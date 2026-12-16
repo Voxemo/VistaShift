@@ -981,7 +981,7 @@ fn set_desktop_wallpaper(path: &Path) -> Result<(), String> {
             .collect();
         unsafe {
             #[link(name = "user32")]
-            extern "system" {
+            unsafe extern "system" {
                 fn SystemParametersInfoW(
                     uiAction: u32,
                     uiParam: u32,
