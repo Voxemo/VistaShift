@@ -856,31 +856,60 @@ pub fn save_settings(data_dir: &Path, settings: &Settings) {
 
 /// Start (or stop) the app running when Windows starts, the same way the
 /// installed wallpaper app keeps its own autostart entry in the registry.
+/// Written through the WinAPI directly, so no console window ever flashes.
 pub(crate) fn apply_autostart(enabled: bool) {
     #[cfg(windows)]
     {
-        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-        if enabled {
-            if let Ok(exe) = std::env::current_exe() {
-                let value = format!("\"{}\"", exe.display());
-                let _ = std::process::Command::new("reg")
-                    .args([
-                        "add",
-                        key,
-                        "/v",
-                        "VistaShift",
-                        "/t",
-                        "REG_SZ",
-                        "/d",
-                        &value,
-                        "/f",
-                    ])
-                    .status();
+        use winapi::um::winnt::{KEY_WRITE, REG_SZ};
+        use winapi::um::winreg::{
+            HKEY_CURRENT_USER, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
+        };
+
+        // HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+        let sub_key: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let value_name: Vec<u16> = "VistaShift"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        unsafe {
+            let mut hkey = std::ptr::null_mut();
+            // 0 = REG_OPTION_NON_VOLATILE: the entry survives reboots.
+            let opened = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sub_key.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                KEY_WRITE,
+                std::ptr::null_mut(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            );
+            if opened == 0 && !hkey.is_null() {
+                if enabled {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let data = format!("\"{}\"", exe.display())
+                            .encode_utf16()
+                            .chain(std::iter::once(0))
+                            .collect::<Vec<u16>>();
+                        RegSetValueExW(
+                            hkey,
+                            value_name.as_ptr(),
+                            0,
+                            REG_SZ,
+                            data.as_ptr() as *const winapi::shared::minwindef::BYTE,
+                            ((data.len() - 1) * 2) as u32,
+                        );
+                    }
+                } else {
+                    RegDeleteValueW(hkey, value_name.as_ptr());
+                }
+                RegCloseKey(hkey);
             }
-        } else {
-            let _ = std::process::Command::new("reg")
-                .args(["delete", key, "/v", "VistaShift", "/f"])
-                .status();
         }
     }
     #[cfg(not(windows))]
@@ -986,9 +1015,27 @@ fn set_desktop_wallpaper(path: &Path) -> Result<(), String> {
 pub(crate) fn open_url(url: &str) {
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn();
+        use winapi::um::shellapi::ShellExecuteW;
+        use winapi::um::winuser::SW_SHOWNORMAL;
+
+        let operation: Vec<u16> = "open"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let file: Vec<u16> = url
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
     }
     #[cfg(target_os = "macos")]
     {

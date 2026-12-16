@@ -10,7 +10,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 ureq = "2"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
-winapi = { version = "0.3", features = ["winuser", "wingdi", "windef", "dwmapi"] }
+winapi = { version = "0.3", features = ["winuser", "wingdi", "windef", "dwmapi", "winnt", "winreg", "shellapi"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [build-dependencies]

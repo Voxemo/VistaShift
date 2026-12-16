@@ -348,3 +348,31 @@ fn window_size_override_is_understood() {
     assert_eq!(parse_window_size("tiny"), None);
     assert_eq!(parse_window_size("100x100"), None);
 }
+
+// ---- 11. autostart -----------------------------------------------------------
+
+#[test]
+#[cfg(windows)]
+fn autostart_toggles_the_run_entry() {
+    fn run_value_exists() -> bool {
+        let out = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "VistaShift",
+            ])
+            .output()
+            .expect("reg query ran");
+        out.status.success()
+    }
+
+    // The WinAPI write must land in the Run key, and the delete must remove it.
+    apply_autostart(true);
+    assert!(run_value_exists(), "enabling writes the Run entry");
+    apply_autostart(false);
+    assert!(!run_value_exists(), "disabling removes the Run entry");
+    // Leave the entry enabled, matching the shipped default settings.
+    apply_autostart(true);
+    assert!(run_value_exists(), "re-enabling writes it again");
+}
