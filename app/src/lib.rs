@@ -1073,12 +1073,17 @@ fn find_own_window() -> Option<isize> {
 }
 
 /// Copy the window's pixels into a PNG file.
+///
+/// The window is rendered with `PrintWindow` + `PW_RENDERFULLCONTENT`, which
+/// makes it paint itself fully into the bitmap — GPU-rendered content
+/// included — no matter what the window's device context happens to hold or
+/// which windows overlap it. A plain BitBlt of the window DC is the fallback.
 fn capture_window(hwnd: isize, out: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         use winapi::shared::windef::RECT;
         use winapi::um::wingdi::*;
-        use winapi::um::winuser::{GetWindowDC, ReleaseDC};
+        use winapi::um::winuser::{GetWindowDC, PrintWindow, ReleaseDC};
 
         unsafe {
             let hwnd = hwnd as winapi::shared::windef::HWND;
@@ -1118,22 +1123,33 @@ fn capture_window(hwnd: isize, out: &Path) -> Result<(), String> {
             }
             let (w, h) = (w as u32, h as u32);
 
+            // Render the whole window into the bitmap, then crop to the inset
+            // visible bounds, so the capture works the same whether the pixels
+            // come from PrintWindow or the BitBlt fallback.
+            let full_w = rect.right - rect.left;
+            let full_h = rect.bottom - rect.top;
+            let (ox, oy) = (vx0 - rect.left, vy0 - rect.top);
+
             let hdc_win = GetWindowDC(hwnd as *mut _);
             let hdc_mem = CreateCompatibleDC(hdc_win);
-            let hbm = CreateCompatibleBitmap(hdc_win, w as i32, h as i32);
+            let hbm = CreateCompatibleBitmap(hdc_win, full_w, full_h);
             let old = SelectObject(hdc_mem, hbm as *mut _);
-            // The window DC starts at the raw rect, which is wider than the
-            // visible bounds; shift the source so the copy starts exactly at
-            // the inset window's top-left corner.
-            let ox = vx0 - rect.left;
-            let oy = vy0 - rect.top;
-            BitBlt(hdc_mem, 0, 0, w as i32, h as i32, hdc_win, ox, oy, SRCCOPY);
+
+            // PW_RENDERFULLCONTENT forces a full, synchronous paint of the
+            // window into the bitmap. The window DC of a GPU-rendered window
+            // can otherwise hold a stale or partially-painted frame (the
+            // bottom rows came out black before this), so prefer PrintWindow
+            // and only fall back to a BitBlt of the DC if it fails.
+            const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+            if PrintWindow(hwnd as *mut _, hdc_mem, PW_RENDERFULLCONTENT) == 0 {
+                BitBlt(hdc_mem, 0, 0, full_w, full_h, hdc_win, 0, 0, SRCCOPY);
+            }
 
             let mut bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w as i32,
-                    biHeight: -(h as i32), // top-down
+                    biWidth: full_w,
+                    biHeight: -full_h, // top-down
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB,
@@ -1150,12 +1166,12 @@ fn capture_window(hwnd: isize, out: &Path) -> Result<(), String> {
                     rgbReserved: 0,
                 }; 1],
             };
-            let mut buf = vec![0u8; (w * h * 4) as usize];
+            let mut buf = vec![0u8; (full_w * full_h * 4) as usize];
             GetDIBits(
                 hdc_mem,
                 hbm,
                 0,
-                h,
+                full_h as u32,
                 buf.as_mut_ptr() as *mut _,
                 &mut bmi,
                 DIB_RGB_COLORS,
@@ -1166,12 +1182,19 @@ fn capture_window(hwnd: isize, out: &Path) -> Result<(), String> {
             DeleteDC(hdc_mem);
             ReleaseDC(hwnd as *mut _, hdc_win);
 
-            // BGRA -> RGB
-            let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-            for px in buf.chunks_exact(4) {
-                rgb.push(px[2]);
-                rgb.push(px[1]);
-                rgb.push(px[0]);
+            // Crop the full-window bitmap to the inset visible bounds and
+            // convert BGRA -> RGB.
+            let (crop_x, crop_y) = (ox as usize, oy as usize);
+            let (crop_w, crop_h) = (w as usize, h as usize);
+            let mut rgb = Vec::with_capacity(crop_w * crop_h * 3);
+            for row in crop_y..crop_y + crop_h {
+                let row_start = (row * full_w as usize + crop_x) * 4;
+                let row_buf = &buf[row_start..row_start + crop_w * 4];
+                for px in row_buf.chunks_exact(4) {
+                    rgb.push(px[2]);
+                    rgb.push(px[1]);
+                    rgb.push(px[0]);
+                }
             }
             let img = image::RgbImage::from_raw(w, h, rgb)
                 .ok_or_else(|| "could not build the image".to_string())?;
