@@ -1101,8 +1101,18 @@ fn capture_window(hwnd: isize, out: &Path) -> Result<(), String> {
                 &mut visible as *mut RECT as *mut winapi::ctypes::c_void,
                 std::mem::size_of::<RECT>() as u32,
             );
-            let w = visible.right - visible.left;
-            let h = visible.bottom - visible.top;
+            // At non-integer display scaling (e.g. 175%) the extended frame
+            // bounds can run a couple of pixels past the actually-visible
+            // window, letting thin desktop strips bleed into the capture on
+            // the left, right and top edges. Pull the bounds in by a few
+            // pixels on every side so the shot is always the app window alone.
+            const INSET: i32 = 3;
+            let vx0 = visible.left + INSET;
+            let vy0 = visible.top + INSET;
+            let vx1 = visible.right - INSET;
+            let vy1 = visible.bottom - INSET;
+            let w = vx1 - vx0;
+            let h = vy1 - vy0;
             if w <= 0 || h <= 0 {
                 return Err("window has no size yet".into());
             }
@@ -1114,9 +1124,9 @@ fn capture_window(hwnd: isize, out: &Path) -> Result<(), String> {
             let old = SelectObject(hdc_mem, hbm as *mut _);
             // The window DC starts at the raw rect, which is wider than the
             // visible bounds; shift the source so the copy starts exactly at
-            // the visible window's top-left corner.
-            let ox = visible.left - rect.left;
-            let oy = visible.top - rect.top;
+            // the inset window's top-left corner.
+            let ox = vx0 - rect.left;
+            let oy = vy0 - rect.top;
             BitBlt(hdc_mem, 0, 0, w as i32, h as i32, hdc_win, ox, oy, SRCCOPY);
 
             let mut bmi = BITMAPINFO {
