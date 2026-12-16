@@ -483,14 +483,18 @@ impl eframe::App for WallpaperApp {
         self.poll_messages(ctx);
         self.ui(ctx);
 
-        // Follow the theme with the window chrome: a dark title bar and a
-        // dark taskbar for Twilight, light for Daybreak, so the whole desktop
-        // blends into the app's look. Applied off the UI thread — the
-        // registry write and the Explorer broadcast can take a moment.
+        // Follow the theme with the window's own chrome: the title bar is
+        // painted in the app's colours, so it reads as part of the design
+        // instead of a foreign strip. Per-window only — the system-wide
+        // light/dark preference is left untouched.
         if self.last_chrome != Some(self.settings.theme) {
             self.last_chrome = Some(self.settings.theme);
             let dark = self.settings.theme == theme::ThemeMode::Twilight;
-            std::thread::spawn(move || apply_window_chrome(dark));
+            let t = match self.settings.theme {
+                theme::ThemeMode::Twilight => crate::theme::Theme::twilight(),
+                theme::ThemeMode::Daybreak => crate::theme::Theme::daybreak(),
+            };
+            std::thread::spawn(move || apply_window_chrome(dark, t.canvas, t.text_primary));
         }
 
         // Keep drawing even when the window is not focused (needed for
@@ -888,22 +892,41 @@ pub(crate) fn apply_autostart(enabled: bool) {
 // ---------------------------------------------------------------------------
 // Windows integration
 
-/// Make the Windows chrome follow the theme: the title bar goes dark for
-/// Twilight (light for Daybreak) through DWM, and the taskbar's light/dark
-/// preference is synced, so the strip at the bottom of the screen blends
-/// into the same look instead of clashing with it.
-fn apply_window_chrome(dark: bool) {
+/// Paint the window's title bar in the app's own colours, so the chrome
+/// blends into the design the way Electron apps that draw their own title
+/// bars do. This is per-window only — no system-wide light/dark preference
+/// is touched.
+///
+/// On Windows 11 the caption and text colours are set directly (DWMWA_
+/// CAPTION_COLOR / DWMWA_TEXT_COLOR), matching the theme exactly. On older
+/// builds those attributes don't exist, so the immersive dark-mode flag
+/// (20, or 19 on the oldest) keeps the title bar dark for Twilight and
+/// light for Daybreak.
+fn apply_window_chrome(dark: bool, caption: egui::Color32, text: egui::Color32) {
     #[cfg(windows)]
     {
-        // 1. The title bar itself.
+        // COLORREF is 0x00BBGGRR.
+        let caption_ref =
+            caption.r() as u32 | (caption.g() as u32) << 8 | (caption.b() as u32) << 16;
+        let text_ref = text.r() as u32 | (text.g() as u32) << 8 | (text.b() as u32) << 16;
+
         if let Some(hwnd) = find_own_window() {
             let hwnd = hwnd as winapi::shared::windef::HWND;
-            let on: i32 = if dark { 1 } else { 0 };
             unsafe {
-                // DWMWA_USE_IMMERSIVE_DARK_MODE: attribute 20 on modern
-                // builds, 19 on older ones — setting either is harmless.
+                use winapi::um::dwmapi::DwmSetWindowAttribute;
+                // 1. The exact theme colours (Windows 11).
+                for (attribute, value) in [(35u32, caption_ref), (36u32, text_ref)] {
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        attribute,
+                        &value as *const u32 as *const winapi::ctypes::c_void,
+                        std::mem::size_of::<u32>() as u32,
+                    );
+                }
+                // 2. Older builds fall back to the dark-mode flag.
+                let on: i32 = if dark { 1 } else { 0 };
                 for attribute in [20u32, 19u32] {
-                    let _ = winapi::um::dwmapi::DwmSetWindowAttribute(
+                    let _ = DwmSetWindowAttribute(
                         hwnd,
                         attribute,
                         &on as *const i32 as *const winapi::ctypes::c_void,
@@ -912,56 +935,10 @@ fn apply_window_chrome(dark: bool) {
                 }
             }
         }
-
-        // 2. The taskbar: Windows keeps its light/dark preference in the
-        //    per-user registry; set it and tell Explorer to re-read it.
-        let value = if dark { "0" } else { "1" };
-        for key in ["AppsUseLightTheme", "SystemUsesLightTheme"] {
-            let _ = std::process::Command::new("reg")
-                .args([
-                    "add",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-                    "/v",
-                    key,
-                    "/t",
-                    "REG_DWORD",
-                    "/d",
-                    value,
-                    "/f",
-                ])
-                .status();
-        }
-        broadcast_imersive_color_change();
     }
     #[cfg(not(windows))]
     {
-        let _ = dark;
-    }
-}
-
-/// Nudge Explorer to re-read the light/dark preference right away, instead of
-/// waiting for the next logon.
-fn broadcast_imersive_color_change() {
-    #[cfg(windows)]
-    {
-        use winapi::um::winuser::{
-            SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
-        };
-        let setting: Vec<u16> = "ImmersiveColorSet"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            SendMessageTimeoutW(
-                HWND_BROADCAST,
-                WM_SETTINGCHANGE,
-                0 as _,
-                setting.as_ptr() as _,
-                SMTO_ABORTIFHUNG,
-                500,
-                std::ptr::null_mut(),
-            );
-        }
+        let _ = (dark, caption, text);
     }
 }
 
