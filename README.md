@@ -4,14 +4,14 @@
 
 <h1 align="center">VistaShift</h1>
 
-<p align="center"><em>Open source wallpaper refresher — a fresh desktop background, every day.</em></p>
+<p align="center"><em>Open source daily wallpaper changer for Windows — a fresh Bing background, every day.</em></p>
 
 <p align="center">
   <img src="app/assets/screenshot-twilight.png" alt="VistaShift in the dark Twilight theme" width="640">
   <img src="app/assets/screenshot-daybreak.png" alt="VistaShift in the light Daybreak theme" width="640">
 </p>
 
-VistaShift is a small Windows desktop app that keeps your wallpaper up to date — and dresses the whole window in a design of its own:
+VistaShift is a small, open source daily wallpaper changer for Windows that keeps your desktop background fresh and dresses the whole window in a design of its own:
 
 - **Today — from Bing.** Fetches Bing's Picture of the Day and sets it as your wallpaper automatically. If Bing hasn't published today's picture yet, it shows the newest one available and switches over by itself once today's appears.
 - **Two looks, one identity.** Twilight (dark) and Daybreak (light), switched from the header. The title bar paints itself in the app's colours, so the chrome blends into the design without touching your Windows theme.
