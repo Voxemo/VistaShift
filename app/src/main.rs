@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-const APP_TITLE: &str = "Wallpaper of the Day";
+const APP_TITLE: &str = "VistaShift";
 const ARCHIVE_URL: &str =
     "https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=8&mkt=en-US";
 
@@ -279,12 +279,12 @@ impl WallpaperApp {
         // Top bar with the app name.
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("Wallpaper of the Day");
+                ui.heading("VistaShift");
                 ui.with_layout(
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
                         ui.vertical(|ui| {
-                            ui.weak("A fresh desktop background, every day");
+                            ui.weak("Open source wallpaper refresher");
                             // Show that the app reads the laptop's own clock,
                             // so a time-zone surprise is visible, not hidden.
                             ui.weak(local_clock_line());
@@ -965,7 +965,7 @@ fn pretty_date(raw: &str) -> String {
 
 fn data_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
-        PathBuf::from(appdata).join("Wallpaper of the Day")
+        PathBuf::from(appdata).join("VistaShift")
     } else {
         PathBuf::from("wallpapers")
     }
@@ -1212,13 +1212,38 @@ fn parse_screenshot_arg(args: &[String]) -> Option<PathBuf> {
     None
 }
 
+/// The VistaShift mark — the stacked wallpaper cards with the refresh arrow —
+/// for the window and taskbar. The icon-only logo is embedded at compile time
+/// and resized once at startup, so the exe needs no image files beside it.
+fn app_icon() -> std::sync::Arc<egui::IconData> {
+    const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
+    match image::load_from_memory(LOGO_PNG) {
+        Ok(img) => {
+            let side = 64u32;
+            let resized = img.resize_exact(
+                side,
+                side,
+                image::imageops::FilterType::Lanczos3,
+            );
+            let rgba = resized.to_rgba8();
+            std::sync::Arc::new(egui::IconData {
+                rgba: rgba.into_raw(),
+                width: side,
+                height: side,
+            })
+        }
+        Err(_) => std::sync::Arc::new(egui::IconData::default()),
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let screenshot_path = parse_screenshot_arg(&args);
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1000.0, 640.0])
-        .with_min_inner_size([760.0, 480.0]);
+        .with_min_inner_size([760.0, 480.0])
+        .with_icon(app_icon());
 
     if screenshot_path.is_some() {
         // Do not take focus away from whatever the person is doing.
@@ -1269,7 +1294,7 @@ mod tests {
     /// A private folder for one test, so tests never touch each other.
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir()
-            .join("wallpaper-of-the-day-tests")
+            .join("vista-shift-tests")
             .join(name);
         let _ = std::fs::create_dir_all(&dir);
         dir
@@ -1501,7 +1526,7 @@ mod tests {
     #[test]
     fn screenshot_option_is_understood() {
         let args = vec![
-            "daily-wallpaper.exe".to_string(),
+            "vista-shift.exe".to_string(),
             "--screenshot".to_string(),
             "out.png".to_string(),
         ];
@@ -1510,13 +1535,13 @@ mod tests {
 
     #[test]
     fn screenshot_option_without_a_file_is_ignored() {
-        let args = vec!["daily-wallpaper.exe".to_string(), "--screenshot".to_string()];
+        let args = vec!["vista-shift.exe".to_string(), "--screenshot".to_string()];
         assert_eq!(parse_screenshot_arg(&args), None);
     }
 
     #[test]
     fn running_without_the_option_opens_normally() {
-        let args = vec!["daily-wallpaper.exe".to_string()];
+        let args = vec!["vista-shift.exe".to_string()];
         assert_eq!(parse_screenshot_arg(&args), None);
     }
 
@@ -1572,5 +1597,20 @@ mod tests {
             .to_string();
         assert!(name.starts_with("wallpaper_") && name.ends_with(".jpg"));
         assert!(name.contains(&today_yyyymmdd()));
+    }
+
+    // ---- 9. branding -----------------------------------------------------------
+
+    #[test]
+    fn app_icon_comes_from_the_embedded_logo() {
+        let icon = app_icon();
+        assert_eq!(icon.width, 64);
+        assert_eq!(icon.height, 64);
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+    }
+
+    #[test]
+    fn the_app_is_called_vistashift() {
+        assert_eq!(APP_TITLE, "VistaShift");
     }
 }

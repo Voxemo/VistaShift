@@ -1,0 +1,4 @@
+// The VistaShift mark (stacked wallpaper cards with a refresh arrow),
+// shown by Explorer, the taskbar, and the Alt+Tab switcher.
+1 ICON      "icon.ico"
+10 GROUPICON "icon.ico"
