@@ -25,3 +25,9 @@ codegen-units = 4
 [profile.release]
 opt-level = 3
 lto = true
+# Size tuning: one codegen unit lets LTO see the whole crate at once,
+# aborting on panic drops the unwinding tables, and stripping removes
+# symbol tables nothing reads at runtime.
+codegen-units = 1
+panic = "abort"
+strip = true
