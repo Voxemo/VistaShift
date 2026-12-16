@@ -5,6 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
+// The UI is split into three pieces so the design tokens, the reusable
+// widgets and the screen sections stay separate from the business logic.
+mod components;
+mod theme;
+mod widgets;
+
 const APP_TITLE: &str = "VistaShift";
 const ARCHIVE_URL: &str =
     "https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=8&mkt=en-US";
@@ -12,7 +18,7 @@ const ARCHIVE_URL: &str =
 /// The two wallpaper choices the app offers, as the person described them:
 /// Bing's picture for today, and their own old app's picture kept aside.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum WallpaperSource {
+pub enum WallpaperSource {
     TodayBing,
     OldApp,
 }
@@ -28,12 +34,12 @@ enum Scene {
 /// One picture in the app: either downloaded from Bing's feed (url set) or
 /// drawn by the app itself (scene set).
 #[derive(Clone)]
-struct ImageEntry {
-    title: String,
-    copyright: String,
-    url: String,
-    date: String, // yyyymmdd — the day the picture is featured
-    scene: Option<Scene>, // Some(_) = drawn by the app, None = downloaded
+pub struct ImageEntry {
+    pub(crate) title: String,
+    pub(crate) copyright: String,
+    pub(crate) url: String,
+    pub(crate) date: String, // yyyymmdd — the day the picture is featured
+    pub(crate) scene: Option<Scene>, // Some(_) = drawn by the app, None = downloaded
 }
 
 /// A picture decoded on a worker thread, so the window never stalls.
@@ -54,17 +60,21 @@ enum FetchMsg {
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-struct Settings {
+pub(crate) struct Settings {
     #[serde(default = "default_yes")]
-    show_info_in_app: bool,
+    pub(crate) show_info_in_app: bool,
     #[serde(default)]
-    open_in_browser: bool,
+    pub(crate) open_in_browser: bool,
     #[serde(default = "default_yes")]
-    auto_set_wallpaper: bool,
+    pub(crate) auto_set_wallpaper: bool,
     #[serde(default)]
-    start_with_windows: bool,
+    pub(crate) start_with_windows: bool,
     #[serde(default = "default_yes")]
-    auto_daily_update: bool,
+    pub(crate) auto_daily_update: bool,
+    /// The look: dark "Twilight" or light "Daybreak". Older settings files
+    /// without this field fall back to the default (Twilight).
+    #[serde(default)]
+    pub(crate) theme: theme::ThemeMode,
 }
 
 fn default_yes() -> bool {
@@ -79,48 +89,64 @@ impl Default for Settings {
             auto_set_wallpaper: true,
             start_with_windows: false,
             auto_daily_update: true, // a fresh picture from Bing every day
+            theme: theme::ThemeMode::default(),
         }
     }
 }
 
-enum LoadState {
+#[derive(Clone)]
+pub enum LoadState {
     Loading,
     Ready,
     Failed(String),
 }
 
-struct WallpaperApp {
-    entries: Vec<ImageEntry>,
-    selected: usize,
-    source: WallpaperSource,
-    state: LoadState,
-    texture: Option<egui::TextureHandle>,
+pub(crate) struct WallpaperApp {
+    pub(crate) entries: Vec<ImageEntry>,
+    pub(crate) selected: usize,
+    pub(crate) source: WallpaperSource,
+    pub(crate) state: LoadState,
+    pub(crate) texture: Option<egui::TextureHandle>,
+    /// The embedded logo, shown in the header.
+    pub(crate) logo: Option<egui::TextureHandle>,
+    /// Horizontal offset of the recent-pictures strip (arrow buttons).
+    pub(crate) recent_scroll_x: f32,
     wallpaper_path: Option<PathBuf>,
-    status: String,
-    settings: Settings,
-    last_saved: Settings,
+    pub(crate) status: String,
+    pub(crate) settings: Settings,
+    pub(crate) last_saved: Settings,
     frame_count: u32,
     load_seq: u64,
     screenshot_path: Option<PathBuf>,
     rx: Option<Receiver<FetchMsg>>,
-    tx: Sender<FetchMsg>,
-    data_dir: PathBuf,
+    pub(crate) tx: Sender<FetchMsg>,
+    pub(crate) data_dir: PathBuf,
 }
 
 impl WallpaperApp {
-    fn new(_ctx: egui::Context, screenshot_path: Option<PathBuf>) -> Self {
+    fn new(ctx: egui::Context, screenshot_path: Option<PathBuf>) -> Self {
         let data_dir = data_dir();
         let _ = std::fs::create_dir_all(&data_dir);
         let settings = load_settings(&data_dir);
         let (tx, rx) = mpsc::channel();
         spawn_fetch(tx.clone());
         spawn_daily_watcher(tx.clone());
+        // The header shows the app's own logo mark.
+        let logo = logo_pixels(96).map(|(w, h, rgba)| {
+            ctx.load_texture(
+                "logo",
+                egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba),
+                egui::TextureOptions::LINEAR,
+            )
+        });
         Self {
             entries: Vec::new(),
             selected: 0,
             source: WallpaperSource::TodayBing,
             state: LoadState::Loading,
             texture: None,
+            logo,
+            recent_scroll_x: 0.0,
             wallpaper_path: None,
             status: "Fetching the newest picture from Bing's servers…".into(),
             last_saved: settings.clone(),
@@ -227,7 +253,7 @@ impl WallpaperApp {
 
     /// Load one picture on a worker thread (downloaded or drawn by the app),
     /// so clicking never freezes the window.
-    fn load_entry(&mut self, entry: ImageEntry) {
+    pub(crate) fn load_entry(&mut self, entry: ImageEntry) {
         self.load_seq += 1;
         let seq = self.load_seq;
         self.state = LoadState::Loading;
@@ -254,7 +280,7 @@ impl WallpaperApp {
 
     /// Swap between the two wallpaper choices: today's (Bing) or the person's
     /// own old app's picture.
-    fn switch_source(&mut self, source: WallpaperSource) {
+    pub(crate) fn switch_source(&mut self, source: WallpaperSource) {
         if self.source == source {
             return;
         }
@@ -276,263 +302,115 @@ impl WallpaperApp {
     }
 
     fn ui(&mut self, ctx: &egui::Context) {
-        // Top bar with the app name.
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("VistaShift");
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        ui.vertical(|ui| {
-                            ui.weak("Open source wallpaper refresher");
-                            // Show that the app reads the laptop's own clock,
-                            // so a time-zone surprise is visible, not hidden.
-                            ui.weak(local_clock_line());
-                        });
-                    },
-                );
-            });
-        });
+        // The look comes from the settings (Twilight by default); the theme
+        // module maps its tokens onto egui's style before anything is drawn.
+        let look = theme::Theme::from_mode(self.settings.theme);
+        ctx.style_mut(|style| look.apply(style));
 
-        // Status line at the bottom.
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("ℹ");
-                ui.label(self.status.clone());
-            });
-        });
-
-        // Right-hand column: picture info and settings.
-        egui::SidePanel::right("side")
-            .default_width(320.0)
+        // Top bar: the logo, the app name, the clock, and the theme toggle.
+        egui::TopBottomPanel::top("header")
+            .frame(
+                egui::Frame::none()
+                    .fill(look.surface)
+                    .inner_margin(theme::margin(look.space_2, 10.0)),
+            )
             .show(ctx, |ui| {
-                ui.add_space(4.0);
-
-                // The two wallpaper choices the person asked for.
-                ui.heading("Choose a wallpaper");
-                ui.add_space(4.0);
-                if ui
-                    .selectable_label(
-                        self.source == WallpaperSource::TodayBing,
-                        "Today — from Bing",
-                    )
-                    .on_hover_text("Bing's daily picture, refreshed every day")
-                    .clicked()
-                {
-                    self.switch_source(WallpaperSource::TodayBing);
-                }
-                if ui
-                    .selectable_label(self.source == WallpaperSource::OldApp, "Old — your app")
-                    .on_hover_text("The bridge scene from your first wallpaper app")
-                    .clicked()
-                {
-                    self.switch_source(WallpaperSource::OldApp);
-                }
-                ui.add_space(8.0);
-
-                // Info card (kept inside the app — no browser popup).
-                if self.settings.show_info_in_app {
-                    let builtin = builtin_entries();
-                    if let Some(entry) =
-                        choose_entry(self.source, &self.entries, &builtin, &today_yyyymmdd())
-                    {
-                        let heading = heading_for(entry, &today_yyyymmdd());
-                        ui.heading(heading);
-                        ui.add_space(4.0);
-                        egui::Frame::group(ui.style())
-                            .show(ui, |ui| {
-                                ui.set_min_width(280.0);
-                                ui.label(&entry.title);
-                                ui.add_space(4.0);
-                                if !entry.date.is_empty() {
-                                    ui.weak(pretty_date(&entry.date));
-                                }
-                                if !entry.copyright.is_empty() {
-                                    ui.weak(format!("Credit: {}", entry.copyright));
-                                }
-                            });
-                        // A short line that explains the chosen source.
-                        match self.source {
-                            WallpaperSource::TodayBing => {
-                                // When the picture is not the laptop's date,
-                                // explain why — not a bug — in both directions.
-                                let today = today_yyyymmdd();
-                                if !entry.date.is_empty() && entry.date != today {
-                                    ui.add_space(4.0);
-                                    ui.weak(if entry.date < today {
-                                        "Bing publishes the new picture later in the day — this is the newest one available right now, and the app switches over by itself once today's appears."
-                                    } else {
-                                        "Bing's feed runs ahead of your calendar — this is the newest picture it has, and the app always shows the one for your own date."
-                                    });
-                                }
-                            }
-                            WallpaperSource::OldApp => {
-                                ui.add_space(4.0);
-                                ui.weak(
-                                    "Your own choice — kept alongside Bing's daily picture, so you can switch back any time.",
-                                );
-                            }
-                        }
-                        ui.add_space(6.0);
-                    }
-                }
-
-                if ui
-                    .add_sized(
-                        [280.0, 34.0],
-                        egui::Button::new("Set as wallpaper").fill(ui.visuals().selection.bg_fill),
-                    )
-                    .clicked()
-                {
-                    self.set_wallpaper_clicked();
-                }
-                ui.add_space(4.0);
-                if ui
-                    .add_sized([280.0, 30.0], egui::Button::new("Get a new picture"))
-                    .clicked()
-                {
-                    match self.source {
-                        WallpaperSource::TodayBing => {
-                            if !self.entries.is_empty() {
-                                let next = (self.selected + 1) % self.entries.len();
-                                self.selected = next;
-                                if let Some(e) = self.entries.get(next).cloned() {
-                                    self.load_entry(e);
-                                }
-                            } else {
-                                self.status =
-                                    "No pictures to cycle yet — waiting for the feed.".into();
-                            }
-                        }
-                        WallpaperSource::OldApp => {
-                            if let Some(e) = builtin_entries().get(1).cloned() {
-                                self.load_entry(e);
-                                self.status =
-                                    "Redrew your old wallpaper — the bridge scene.".into();
-                            }
-                        }
-                    }
-                }
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                if !self.entries.is_empty() {
-                    ui.heading("Recent pictures");
-                    ui.add_space(4.0);
-                    let mut pick: Option<usize> = None;
-                    egui::ScrollArea::vertical()
-                        .id_salt("recent")
-                        .max_height(190.0)
-                        .show(ui, |ui| {
-                            for (i, entry) in self.entries.iter().enumerate() {
-                                let selected = i == self.selected;
-                                let label = if entry.date.is_empty() {
-                                    format!("From your old app — {}", entry.title)
-                                } else {
-                                    format!("{} — {}", pretty_date(&entry.date), entry.title)
-                                };
-                                if ui
-                                    .selectable_label(selected, label)
-                                    .on_hover_text(&entry.title)
-                                    .clicked()
-                                {
-                                    pick = Some(i);
-                                }
-                            }
-                        });
-                    if let Some(i) = pick {
-                        if let Some(e) = self.entries.get(i).cloned() {
-                            self.selected = i;
-                            self.load_entry(e);
-                        }
-                    }
-                }
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                ui.heading("Settings");
-                ui.add_space(4.0);
-                ui.toggle_value(&mut self.settings.show_info_in_app, "Show info inside the app");
-                ui.toggle_value(&mut self.settings.open_in_browser, "Open info in web browser");
-                ui.toggle_value(
-                    &mut self.settings.auto_set_wallpaper,
-                    "Set wallpaper automatically",
-                );
-                ui.toggle_value(&mut self.settings.start_with_windows, "Start with Windows");
-                ui.toggle_value(
-                    &mut self.settings.auto_daily_update,
-                    "Get a new picture every day",
-                );
-                if self.settings.auto_daily_update {
-                    ui.weak("A fresh picture from Bing's servers each day.");
-                }
-                ui.add_space(6.0);
-                if self.settings.open_in_browser {
-                    if ui.button("Open info in browser now").clicked() {
-                        open_url("https://www.bing.com");
-                        self.status = "Opened the info page in your browser.".into();
-                    }
-                } else {
-                    ui.weak("Info stays inside the app — no browser pops up.");
-                }
-
-                // Remember the person's choices between runs, like the
-                // installed wallpaper app does with its own settings file.
-                if self.settings != self.last_saved {
-                    save_settings(&self.data_dir, &self.settings);
-                    // reg.exe can take a moment — keep it off the UI thread.
-                    let enabled = self.settings.start_with_windows;
-                    std::thread::spawn(move || apply_autostart(enabled));
-                    self.last_saved = self.settings.clone();
-                    self.status = "Settings saved.".into();
-                }
+                components::header(ui, &look, self);
             });
+
+        // Status line at the bottom: the app's honest one-line status.
+        egui::TopBottomPanel::bottom("status")
+            .frame(
+                egui::Frame::none()
+                    .fill(look.surface)
+                    .inner_margin(theme::margin(16.0, 7.0)),
+            )
+            .show(ctx, |ui| {
+                components::status_bar(ui, &look, self);
+            });
+
+        // The sidebar content (source picker, info card, actions, toggles)
+        // lives in components::sidebar_controls and is placed by the
+        // responsive layout in the central panel below.
 
         // Centre: the picture itself.
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let (show_loading, show_failed, failed_msg, show_ready) = match &self.state {
-                LoadState::Loading => (true, false, String::new(), false),
-                LoadState::Ready => (false, false, String::new(), true),
-                LoadState::Failed(s) => (false, true, s.clone(), false),
-            };
-            if show_loading {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(60.0);
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(24.0));
-                        ui.label("Fetching the newest picture…");
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(look.canvas)
+                    .inner_margin(egui::Margin::same(look.space_2)),
+            )
+            .show(ctx, |ui| {
+                if components::is_wide_layout(ui.available_width()) {
+                    // Two columns: the picture column expands, the sidebar is
+                    // capped at 340px and scrolls inside its own frame.
+                    let panel_h = ui.available_height();
+                    ui.horizontal_top(|ui| {
+                        let side_w = 340.0;
+                        let left_w = (ui.available_width() - side_w - look.space_2).max(240.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(left_w);
+                            components::wallpaper_hero(ui, &look, self);
+                            ui.add_space(look.space_3);
+                            components::recent_strip(ui, &look, self);
+                        });
+                        ui.add_space(look.space_2);
+                        egui::Frame::none()
+                            .fill(look.surface)
+                            .stroke(egui::Stroke::new(1.0_f32, look.border))
+                            .rounding(look.radius_lg)
+                            .inner_margin(egui::Margin::same(look.space_2))
+                            .show(ui, |ui| {
+                                ui.set_width(side_w - 32.0);
+                                // Fill the panel height (minus the frame's own
+                                // inner margins) so the sidebar reaches the bottom.
+                                ui.set_min_height((panel_h - 2.0 * look.space_2).max(240.0));
+                                egui::ScrollArea::vertical()
+                                    .id_salt("sidebar_scroll")
+                                    .show(ui, |ui| {
+                                        // Frames and scroll areas inherit the
+                                        // parent's layout — pin the vertical stack.
+                                        ui.with_layout(
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                components::sidebar_controls(ui, &look, self);
+                                            },
+                                        );
+                                    });
+                            });
                     });
-                });
-            } else if show_failed {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(60.0);
-                    ui.label(failed_msg);
-                    if ui.button("Try again").clicked() {
-                        self.state = LoadState::Loading;
-                        let tx = self.tx.clone();
-                        spawn_fetch(tx);
-                    }
-                });
-            } else if show_ready {
-                if let Some(texture) = &self.texture {
-                    ui.centered_and_justified(|ui| {
-                        let max = ui.available_size();
-                        ui.add(
-                            egui::Image::new(texture)
-                                .max_size(max)
-                                .maintain_aspect_ratio(true),
-                        );
+                } else {
+                    // Below the breakpoint everything stacks, and the whole
+                    // column scrolls so nothing is ever clipped.
+                    ui.vertical(|ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("stacked_main")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                components::wallpaper_hero(ui, &look, self);
+                                ui.add_space(look.space_3);
+                                components::recent_strip(ui, &look, self);
+                                ui.add_space(look.space_3);
+                                egui::Frame::none()
+                                    .fill(look.surface)
+                                    .stroke(egui::Stroke::new(1.0_f32, look.border))
+                                    .rounding(look.radius_lg)
+                                    .inner_margin(egui::Margin::same(look.space_2))
+                                    .show(ui, |ui| {
+                                        ui.with_layout(
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                components::sidebar_controls(ui, &look, self);
+                                            },
+                                        );
+                                    });
+                            });
                     });
                 }
-            }
-        });
+            });
     }
 
-    fn set_wallpaper_clicked(&mut self) {
+    pub(crate) fn set_wallpaper_clicked(&mut self) {
         match &self.wallpaper_path {
             Some(path) => self.set_wallpaper_async(path.clone()),
             None => self.status = "No picture yet — wait for it to load.".into(),
@@ -586,7 +464,7 @@ impl eframe::App for WallpaperApp {
 // ---------------------------------------------------------------------------
 // Data fetching
 
-fn spawn_fetch(tx: Sender<FetchMsg>) {
+pub(crate) fn spawn_fetch(tx: Sender<FetchMsg>) {
     std::thread::spawn(move || {
         match fetch_archive() {
             Ok(entries) => {
@@ -705,7 +583,7 @@ fn decode_picture(bytes: &[u8], date: &str, data_dir: &Path) -> Result<DecodedIm
 /// The app's own two wallpapers, matching the person's two pictures:
 /// a mountain scene for today's (Bing's) slot and a bridge scene for their
 /// own old app's slot.
-fn builtin_entries() -> Vec<ImageEntry> {
+pub(crate) fn builtin_entries() -> Vec<ImageEntry> {
     let today = chrono::Local::now().date_naive();
     vec![
         ImageEntry {
@@ -731,7 +609,7 @@ fn builtin_entries() -> Vec<ImageEntry> {
 /// tomorrow's picture early) or a day behind (today's picture appears late),
 /// so "the newest entry" is not always "today's picture". The picture that
 /// belongs to the local day wins first.
-fn choose_entry<'a>(
+pub(crate) fn choose_entry<'a>(
     source: WallpaperSource,
     feed: &'a [ImageEntry],
     builtin: &'a [ImageEntry],
@@ -762,7 +640,7 @@ fn todays_entry<'a>(entries: &'a [ImageEntry], today: &str) -> Option<&'a ImageE
 }
 
 /// The info card's heading, matching what the picture really is.
-fn heading_for(entry: &ImageEntry, today: &str) -> &'static str {
+pub(crate) fn heading_for(entry: &ImageEntry, today: &str) -> &'static str {
     match entry.scene {
         Some(Scene::Bridge) => "Your old wallpaper",
         _ => {
@@ -933,7 +811,7 @@ fn bridge_image() -> image::RgbImage {
 }
 
 /// Today's date as yyyymmdd, in the person's own time zone.
-fn today_yyyymmdd() -> String {
+pub(crate) fn today_yyyymmdd() -> String {
     chrono::Local::now().format("%Y%m%d").to_string()
 }
 
@@ -941,7 +819,7 @@ fn today_yyyymmdd() -> String {
 /// the person can see the app follows the local clock (time zone) rather
 /// than a fixed one — the kind of thing that makes a wallpaper look a day
 /// old or switch over at the wrong hour.
-fn local_clock_line() -> String {
+pub(crate) fn local_clock_line() -> String {
     let now = chrono::Local::now();
     format!(
         "Your laptop: {} · UTC{}",
@@ -950,7 +828,7 @@ fn local_clock_line() -> String {
     )
 }
 
-fn pretty_date(raw: &str) -> String {
+pub(crate) fn pretty_date(raw: &str) -> String {
     if raw.len() == 8 {
         if let Ok(d) = chrono::NaiveDate::parse_from_str(raw, "%Y%m%d") {
             return d.format("%b %d, %Y").to_string();
@@ -983,7 +861,7 @@ fn load_settings(data_dir: &Path) -> Settings {
         .unwrap_or_else(Settings::default)
 }
 
-fn save_settings(data_dir: &Path, settings: &Settings) {
+pub(crate) fn save_settings(data_dir: &Path, settings: &Settings) {
     if let Ok(json) = serde_json::to_string_pretty(settings) {
         let _ = std::fs::write(settings_path(data_dir), json);
     }
@@ -991,7 +869,7 @@ fn save_settings(data_dir: &Path, settings: &Settings) {
 
 /// Start (or stop) the app running when Windows starts, the same way the
 /// installed wallpaper app keeps its own autostart entry in the registry.
-fn apply_autostart(enabled: bool) {
+pub(crate) fn apply_autostart(enabled: bool) {
     #[cfg(windows)]
     {
         let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
@@ -1068,7 +946,7 @@ fn set_desktop_wallpaper(path: &Path) -> Result<(), String> {
     }
 }
 
-fn open_url(url: &str) {
+pub(crate) fn open_url(url: &str) {
     #[cfg(windows)]
     {
         let _ = std::process::Command::new("cmd")
@@ -1215,24 +1093,37 @@ fn parse_screenshot_arg(args: &[String]) -> Option<PathBuf> {
 /// The VistaShift mark — the stacked wallpaper cards with the refresh arrow —
 /// for the window and taskbar. The icon-only logo is embedded at compile time
 /// and resized once at startup, so the exe needs no image files beside it.
-fn app_icon() -> std::sync::Arc<egui::IconData> {
+/// Decode the embedded logo into raw RGBA pixels — used for both the
+/// window/taskbar icon and the header image.
+fn logo_pixels(side: u32) -> Option<(u32, u32, Vec<u8>)> {
     const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
-    match image::load_from_memory(LOGO_PNG) {
-        Ok(img) => {
-            let side = 64u32;
-            let resized = img.resize_exact(
-                side,
-                side,
-                image::imageops::FilterType::Lanczos3,
-            );
-            let rgba = resized.to_rgba8();
-            std::sync::Arc::new(egui::IconData {
-                rgba: rgba.into_raw(),
-                width: side,
-                height: side,
-            })
-        }
-        Err(_) => std::sync::Arc::new(egui::IconData::default()),
+    let img = image::load_from_memory(LOGO_PNG).ok()?;
+    let resized = img.resize_exact(side, side, image::imageops::FilterType::Lanczos3);
+    let rgba = resized.to_rgba8();
+    Some((side, side, rgba.into_raw()))
+}
+
+fn app_icon() -> std::sync::Arc<egui::IconData> {
+    match logo_pixels(64) {
+        Some((w, h, rgba)) => std::sync::Arc::new(egui::IconData {
+            rgba,
+            width: w,
+            height: h,
+        }),
+        None => std::sync::Arc::new(egui::IconData::default()),
+    }
+}
+
+/// Parse a "1280x800" style window-size string (pure, testable). Used by
+/// the VISTASHIFT_WINDOW environment override.
+pub(crate) fn parse_window_size(raw: &str) -> Option<(u32, u32)> {
+    let (w, h) = raw.split_once('x')?;
+    let w = w.trim().parse().ok()?;
+    let h = h.trim().parse().ok()?;
+    if w >= 320 && h >= 240 {
+        Some((w, h))
+    } else {
+        None
     }
 }
 
@@ -1244,6 +1135,14 @@ fn main() -> eframe::Result<()> {
         .with_inner_size([1000.0, 640.0])
         .with_min_inner_size([760.0, 480.0])
         .with_icon(app_icon());
+
+    // An optional window-size override, handy for checking the layout at
+    // different sizes:  VISTASHIFT_WINDOW=1280x800
+    if let Ok(size) = std::env::var("VISTASHIFT_WINDOW") {
+        if let Some((w, h)) = parse_window_size(&size) {
+            viewport = viewport.with_inner_size([w as f32, h as f32]);
+        }
+    }
 
     if screenshot_path.is_some() {
         // Do not take focus away from whatever the person is doing.
@@ -1612,5 +1511,42 @@ mod tests {
     #[test]
     fn the_app_is_called_vistashift() {
         assert_eq!(APP_TITLE, "VistaShift");
+    }
+
+    // ---- 10. the redesigned UI ---------------------------------------------
+
+    #[test]
+    fn theme_roundtrips_through_the_settings_file() {
+        let dir = temp_dir("theme-roundtrip");
+        let mut s = Settings::default();
+        assert_eq!(s.theme, theme::ThemeMode::Twilight);
+        s.theme = theme::ThemeMode::Daybreak;
+        save_settings(&dir, &s);
+        let loaded = load_settings(&dir);
+        assert_eq!(loaded.theme, theme::ThemeMode::Daybreak);
+    }
+
+    #[test]
+    fn an_old_settings_file_without_a_theme_still_loads() {
+        let dir = temp_dir("theme-old-file");
+        let _ = std::fs::write(settings_path(&dir), r#"{"open_in_browser": true}"#);
+        let s = load_settings(&dir);
+        assert!(s.open_in_browser);
+        assert_eq!(s.theme, theme::ThemeMode::default());
+    }
+
+    #[test]
+    fn window_size_override_is_understood() {
+        assert_eq!(parse_window_size("1280x800"), Some((1280, 800)));
+        assert_eq!(parse_window_size("860 x 640"), Some((860, 640)));
+        assert_eq!(parse_window_size("tiny"), None);
+        assert_eq!(parse_window_size("100x100"), None);
+    }
+
+    #[test]
+    fn the_logo_helper_produces_square_rgba_pixels() {
+        let (w, h, rgba) = logo_pixels(48).expect("logo.png must decode");
+        assert_eq!((w, h), (48, 48));
+        assert_eq!(rgba.len(), 48 * 48 * 4);
     }
 }
