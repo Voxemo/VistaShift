@@ -53,11 +53,12 @@ pub fn draw_icon(painter: &egui::Painter, kind: IconKind, rect: Rect, color: Col
             );
         }
         IconKind::ChevronLeft => {
+            // Vertex on the left, the two tips on the right: "<".
             painter.add(egui::Shape::line(
                 vec![
-                    Pos2::new(rect.max.x - w * 0.60, rect.min.y + w * 0.30),
-                    Pos2::new(rect.max.x - w * 0.40, c.y),
-                    Pos2::new(rect.max.x - w * 0.60, rect.max.y - w * 0.30),
+                    Pos2::new(rect.min.x + w * 0.60, rect.min.y + w * 0.30),
+                    Pos2::new(rect.min.x + w * 0.40, c.y),
+                    Pos2::new(rect.min.x + w * 0.60, rect.max.y - w * 0.30),
                 ],
                 Stroke::new(2.0_f32, color),
             ));
@@ -147,8 +148,13 @@ fn focus_ring(ui: &Ui, theme: &Theme, response: &Response, rect: Rect, rounding:
     }
 }
 
-/// Fill a rounded rectangle with a horizontal gradient, by painting the
-/// rounded base in the mid colour and laying gradient slices inside it.
+/// Fill a rounded rectangle with a smooth horizontal gradient.
+///
+/// Painted as a single mesh with per-vertex colours, so there are no flat
+/// mid-colour bands: the body is a fan of vertical slices whose top and
+/// bottom edges follow the rounding, and small triangle fans close off the
+/// four corners. Gamma-space interpolation keeps the mid-tones rich
+/// instead of washing out.
 pub fn paint_gradient(
     painter: &egui::Painter,
     rect: Rect,
@@ -156,23 +162,76 @@ pub fn paint_gradient(
     from: Color32,
     to: Color32,
 ) {
-    painter.rect_filled(rect, rounding, from.lerp_to_gamma(to, 0.5));
+    let r = rounding
+        .min(rect.width() / 2.0)
+        .min(rect.height() / 2.0);
     let slices = 24;
-    for i in 0..slices {
-        let t0 = i as f32 / slices as f32;
-        let t1 = (i + 1) as f32 / slices as f32;
-        let x0 = rect.min.x + rect.width() * t0;
-        let x1 = rect.min.x + rect.width() * t1;
-        let colour = from.lerp_to_gamma(to, (t0 + t1) / 2.0);
-        painter.rect_filled(
-            Rect::from_min_max(
-                Pos2::new(x0, rect.min.y + rounding),
-                Pos2::new(x1, rect.max.y - rounding),
-            ),
-            0.0,
-            colour,
-        );
+    let w = rect.width();
+    // Position along the gradient: 0 at the left edge, 1 at the right.
+    let t_at = |x: f32| ((x - rect.min.x) / w).clamp(0.0, 1.0);
+
+    let mut mesh = egui::Mesh::default();
+    fn vertex(mesh: &mut egui::Mesh, pos: Pos2, colour: Color32) -> u32 {
+        let idx = mesh.vertices.len() as u32;
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos,
+            uv: Pos2::ZERO,
+            color: colour,
+        });
+        idx
     }
+
+    // The body: vertical slices, the outermost pair pulled in by the
+    // rounding so the corner fans below can close the corners off.
+    let mut top_prev: Option<u32> = None;
+    let mut bottom_prev: Option<u32> = None;
+    for i in 0..=slices {
+        let x = rect.min.x + w * (i as f32 / slices as f32);
+        let inset = if i == 0 || i == slices { r } else { 0.0 };
+        let top = vertex(
+            &mut mesh,
+            Pos2::new(x, rect.min.y + inset),
+            from.lerp_to_gamma(to, t_at(x)),
+        );
+        let bottom = vertex(
+            &mut mesh,
+            Pos2::new(x, rect.max.y - inset),
+            from.lerp_to_gamma(to, t_at(x)),
+        );
+        if let (Some(tp), Some(bp)) = (top_prev, bottom_prev) {
+            mesh.add_triangle(tp, bottom, top);
+            mesh.add_triangle(tp, bp, bottom);
+        }
+        top_prev = Some(top);
+        bottom_prev = Some(bottom);
+    }
+
+    // The four rounded corners: a triangle fan over a quarter circle each,
+    // coloured by where the corner sits along the gradient.
+    let arc_segments = 5;
+    let corners: [(Pos2, f32, f32); 4] = [
+        // (centre of the corner circle, start angle, end angle) — angles in
+        // screen space, where y grows downwards.
+        (Pos2::new(rect.min.x + r, rect.min.y + r), 180.0, 270.0),
+        (Pos2::new(rect.max.x - r, rect.min.y + r), 270.0, 360.0),
+        (Pos2::new(rect.max.x - r, rect.max.y - r), 0.0, 90.0),
+        (Pos2::new(rect.min.x + r, rect.max.y - r), 90.0, 180.0),
+    ];
+    for (centre, a0, a1) in corners {
+        let centre_v = vertex(&mut mesh, centre, from.lerp_to_gamma(to, t_at(centre.x)));
+        let mut prev: Option<u32> = None;
+        for i in 0..=arc_segments {
+            let angle = (a0 + (a1 - a0) * (i as f32 / arc_segments as f32)).to_radians();
+            let pos = centre + Vec2::new(angle.cos(), angle.sin()) * r;
+            let v = vertex(&mut mesh, pos, from.lerp_to_gamma(to, t_at(pos.x)));
+            if let Some(p) = prev {
+                mesh.add_triangle(centre_v, p, v);
+            }
+            prev = Some(v);
+        }
+    }
+
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 /// Measure a string's width with the current UI's font (for truncation).
@@ -457,57 +516,3 @@ pub fn contain_fit(image_size: Vec2, rect: Rect) -> Rect {
     Rect::from_center_size(rect.center(), size)
 }
 
-// ---------------------------------------------------------------------------
-// Tests.
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn contain_fit_letterspaces_a_wide_image() {
-        // A 16:9 picture in a square box: width wins, height follows.
-        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::splat(400.0));
-        let fitted = contain_fit(Vec2::new(1920.0, 1080.0), rect);
-        assert!((fitted.width() - 400.0).abs() < 0.01);
-        let aspect = fitted.width() / fitted.height();
-        assert!((aspect - 1920.0 / 1080.0).abs() < 0.01, "aspect kept");
-    }
-
-    #[test]
-    fn contain_fit_letterspaces_a_tall_image() {
-        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::splat(400.0));
-        let fitted = contain_fit(Vec2::new(1000.0, 2000.0), rect);
-        assert!((fitted.height() - 400.0).abs() < 0.01);
-        let aspect = fitted.width() / fitted.height();
-        assert!((aspect - 0.5).abs() < 0.01, "aspect kept");
-    }
-
-    #[test]
-    fn contain_fit_centres_the_fitted_image() {
-        let rect = Rect::from_min_size(egui::pos2(100.0, 50.0), Vec2::new(500.0, 300.0));
-        let fitted = contain_fit(Vec2::new(1920.0, 1080.0), rect);
-        assert!((fitted.center().x - rect.center().x).abs() < 0.01);
-        assert!((fitted.center().y - rect.center().y).abs() < 0.01);
-    }
-
-    #[test]
-    fn truncate_shortens_long_text_with_an_ellipsis() {
-        // Fake measure: 8 pixels per character.
-        let measure = |s: &str| s.chars().count() as f32 * 8.0;
-        let short = truncate_to_width("Hello", 100.0, &measure);
-        assert_eq!(short, "Hello");
-        let long = truncate_to_width("A very long wallpaper title", 80.0, &measure);
-        assert!(long.ends_with('…'));
-        assert!(long.chars().count() < "A very long wallpaper title".chars().count());
-    }
-
-    #[test]
-    fn gradient_button_and_switches_keep_their_minimum_sizes() {
-        // Pure sizing rule used by the buttons: never below the minimum.
-        let min = Vec2::new(120.0, 38.0);
-        let desired = Vec2::new(min.x.max(60.0), min.y.max(30.0));
-        assert_eq!(desired, Vec2::new(120.0, 38.0));
-    }
-}

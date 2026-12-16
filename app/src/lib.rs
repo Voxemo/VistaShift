@@ -1,0 +1,1234 @@
+//! VistaShift — an open source wallpaper refresher.
+//!
+//! The crate is split so the business logic can be tested without opening a
+//! window: everything lives in this library, and `main.rs` is a thin shell
+//! that just calls [`run`].
+//!
+//! - [`theme`] — the design tokens for the two looks (Twilight / Daybreak).
+//! - [`widgets`] — reusable, presentation-only building blocks.
+//! - [`components`] — the screen sections, composed from tokens and widgets.
+//! - This crate root — the app state, the data fetching, and the Windows
+//!   integration (wallpaper, autostart, window chrome).
+
+pub mod components;
+pub mod theme;
+pub mod widgets;
+
+#[cfg(test)]
+mod tests;
+
+use eframe::egui;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
+
+pub const APP_TITLE: &str = "VistaShift";
+const ARCHIVE_URL: &str =
+    "https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=8&mkt=en-US";
+
+/// A picture the app draws itself — the offline stand-in for Bing's picture.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scene {
+    Mountain,
+}
+
+/// One picture in the app: either downloaded from Bing's feed (url set) or
+/// drawn by the app itself (scene set).
+#[derive(Clone)]
+pub struct ImageEntry {
+    pub title: String,
+    pub copyright: String,
+    pub url: String,
+    pub date: String, // yyyymmdd — the day the picture is featured
+    pub scene: Option<Scene>, // Some(_) = drawn by the app, None = downloaded
+}
+
+/// A picture decoded on a worker thread, so the window never stalls.
+pub(crate) struct DecodedImage {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
+    pub(crate) saved_to: PathBuf,
+}
+
+/// A small preview picture for the recent-pictures strip, decoded on a
+/// worker thread (no file is saved — the strip only needs pixels).
+pub(crate) struct DecodedThumb {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
+}
+
+pub(crate) enum FetchMsg {
+    List(Vec<ImageEntry>),
+    Decoded(u64, DecodedImage),
+    /// A recent-picture thumbnail has arrived (index into the entry list).
+    Thumb(usize, DecodedThumb),
+    DailyRefresh(String),
+    CheckFeed,
+    Status(String),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Settings {
+    #[serde(default = "default_yes")]
+    pub show_info_in_app: bool,
+    #[serde(default)]
+    pub open_in_browser: bool,
+    #[serde(default = "default_yes")]
+    pub auto_set_wallpaper: bool,
+    #[serde(default)]
+    pub start_with_windows: bool,
+    #[serde(default = "default_yes")]
+    pub auto_daily_update: bool,
+    /// The look: dark "Twilight" or light "Daybreak". Older settings files
+    /// without this field fall back to the default (Twilight).
+    #[serde(default)]
+    pub theme: theme::ThemeMode,
+}
+
+fn default_yes() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            show_info_in_app: true,
+            open_in_browser: false,
+            auto_set_wallpaper: true,
+            start_with_windows: false,
+            auto_daily_update: true,
+            theme: theme::ThemeMode::default(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum LoadState {
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+pub struct WallpaperApp {
+    pub(crate) entries: Vec<ImageEntry>,
+    pub(crate) selected: usize,
+    pub(crate) state: LoadState,
+    pub(crate) texture: Option<egui::TextureHandle>,
+    /// The embedded logo, shown in the header.
+    pub(crate) logo: Option<egui::TextureHandle>,
+    /// One preview per recent picture, as it arrives (index = entry index).
+    pub(crate) thumbs: HashMap<usize, egui::TextureHandle>,
+    /// Horizontal offset of the recent-pictures strip (arrow buttons).
+    pub(crate) recent_scroll_x: f32,
+    wallpaper_path: Option<PathBuf>,
+    pub(crate) status: String,
+    pub(crate) settings: Settings,
+    pub(crate) last_saved: Settings,
+    frame_count: u32,
+    load_seq: u64,
+    screenshot_path: Option<PathBuf>,
+    rx: Option<Receiver<FetchMsg>>,
+    pub(crate) tx: Sender<FetchMsg>,
+    pub(crate) data_dir: PathBuf,
+    /// The chrome (title bar / taskbar) the app last applied, so the theme
+    /// toggle only touches Windows when the look actually changes.
+    last_chrome: Option<theme::ThemeMode>,
+}
+
+impl WallpaperApp {
+    fn new(ctx: egui::Context, screenshot_path: Option<PathBuf>) -> Self {
+        let data_dir = data_dir();
+        let _ = std::fs::create_dir_all(&data_dir);
+        let settings = load_settings(&data_dir);
+        let (tx, rx) = mpsc::channel();
+        spawn_fetch(tx.clone());
+        spawn_daily_watcher(tx.clone());
+        // The header shows the app's own logo mark.
+        let logo = logo_pixels(96).map(|(w, h, rgba)| {
+            ctx.load_texture(
+                "logo",
+                egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba),
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        Self {
+            entries: Vec::new(),
+            selected: 0,
+            state: LoadState::Loading,
+            texture: None,
+            logo,
+            thumbs: HashMap::new(),
+            recent_scroll_x: 0.0,
+            wallpaper_path: None,
+            status: "Fetching the newest picture from Bing's servers…".into(),
+            last_saved: settings.clone(),
+            settings,
+            frame_count: 0,
+            load_seq: 0,
+            screenshot_path,
+            rx: Some(rx),
+            tx,
+            data_dir,
+            last_chrome: None,
+        }
+    }
+
+    fn poll_messages(&mut self, ctx: &egui::Context) {
+        let mut messages = Vec::new();
+        if let Some(rx) = &self.rx {
+            while let Ok(msg) = rx.try_recv() {
+                messages.push(msg);
+            }
+        }
+        for msg in messages {
+            match msg {
+                FetchMsg::List(entries) => {
+                    if !entries.is_empty() {
+                        self.entries = entries;
+                        if self.selected >= self.entries.len() {
+                            self.selected = 0;
+                        }
+                        // Show the picture chosen for today's date, then ask
+                        // the workers for a small preview of every entry so
+                        // the strip shows real wallpapers, not placeholders.
+                        let builtin = builtin_entries();
+                        let today = today_yyyymmdd();
+                        if let Some(entry) =
+                            choose_entry(&self.entries, &builtin, &today).cloned()
+                        {
+                            self.load_entry(entry);
+                        }
+                        self.spawn_thumbnails();
+                        // Say plainly whether today's picture is on Bing yet,
+                        // so a one-day gap is explained instead of looking
+                        // like a bug — in both directions (Bing early or late).
+                        if let Some(latest) = self.entries.first() {
+                            self.status = latest_status(latest, &today);
+                        }
+                    }
+                }
+                FetchMsg::Decoded(seq, img) => {
+                    // Only the newest load counts: an older download that
+                    // lands late must not overwrite the picture just picked.
+                    if seq == self.load_seq {
+                        self.apply_decoded(ctx, img);
+                    }
+                }
+                FetchMsg::Thumb(i, thumb) => {
+                    if i < self.entries.len() {
+                        let color = egui::ColorImage::from_rgba_unmultiplied(
+                            [thumb.width as usize, thumb.height as usize],
+                            &thumb.rgba,
+                        );
+                        self.thumbs.insert(
+                            i,
+                            ctx.load_texture(
+                                &format!("thumb_{i}"),
+                                color,
+                                egui::TextureOptions::LINEAR,
+                            ),
+                        );
+                    }
+                }
+                FetchMsg::DailyRefresh(_date) => {
+                    // The day changed while the app was open: ask Bing's
+                    // servers for a new picture, like the daily check does.
+                    if self.settings.auto_daily_update {
+                        self.status =
+                            "A new day — fetching today's picture from Bing's servers…".into();
+                        spawn_fetch(self.tx.clone());
+                    } else {
+                        self.status =
+                            "Automatic daily update is switched off in the settings.".into();
+                    }
+                }
+                FetchMsg::CheckFeed => {
+                    // Bing may publish today's picture later in the day:
+                    // re-check now and then until the newest picture is today's.
+                    let latest_is_today = self
+                        .entries
+                        .first()
+                        .map(|e| e.date == today_yyyymmdd())
+                        .unwrap_or(false);
+                    if !latest_is_today {
+                        self.status = "Checking Bing for today's picture…".into();
+                        spawn_fetch(self.tx.clone());
+                    }
+                }
+                FetchMsg::Status(msg) => self.status = msg,
+                FetchMsg::Failed(msg) => self.state = LoadState::Failed(msg),
+            }
+        }
+    }
+
+    /// Show a picture that was downloaded and decoded on a worker thread.
+    fn apply_decoded(&mut self, ctx: &egui::Context, img: DecodedImage) {
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            [img.width as usize, img.height as usize],
+            &img.rgba,
+        );
+        self.texture = Some(ctx.load_texture(
+            "wallpaper",
+            color,
+            egui::TextureOptions::LINEAR,
+        ));
+        self.wallpaper_path = Some(img.saved_to.clone());
+        self.state = LoadState::Ready;
+        if self.settings.auto_set_wallpaper {
+            self.set_wallpaper_async(img.saved_to);
+        } else {
+            self.status = "Picture ready — press “Set as wallpaper” when you like it."
+                .into();
+        }
+    }
+
+    /// Load one picture on a worker thread (downloaded or drawn by the app),
+    /// so clicking never freezes the window.
+    pub(crate) fn load_entry(&mut self, entry: ImageEntry) {
+        self.load_seq += 1;
+        let seq = self.load_seq;
+        self.state = LoadState::Loading;
+        self.status = "Loading that picture…".into();
+        let data_dir = self.data_dir.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let bytes = match entry.scene {
+                Some(scene) => scene_bytes(scene),
+                None if entry.url.is_empty() => gradient_bytes(),
+                None => download_image(&entry.url).unwrap_or_else(|_| gradient_bytes()),
+            };
+            match decode_picture(&bytes, &entry.date, &data_dir) {
+                Ok(decoded) => {
+                    let _ = tx.send(FetchMsg::Decoded(seq, decoded));
+                }
+                Err(e) => {
+                    let _ = tx
+                        .send(FetchMsg::Failed(format!("Could not read the picture ({e}).")));
+                }
+            }
+        });
+    }
+
+    /// Fetch a small preview for every recent picture, off the UI thread, so
+    /// the strip shows the actual wallpapers. Each card keeps its brand
+    /// gradient as the placeholder until its thumbnail arrives.
+    fn spawn_thumbnails(&self) {
+        let tx = self.tx.clone();
+        let entries = self.entries.clone();
+        std::thread::spawn(move || {
+            for (i, entry) in entries.iter().enumerate() {
+                let bytes = match entry.scene {
+                    Some(scene) => scene_bytes(scene),
+                    None if entry.url.is_empty() => gradient_bytes(),
+                    None => download_image(&thumbnail_url(&entry.url))
+                        .unwrap_or_else(|_| gradient_bytes()),
+                };
+                let Ok(dyn_img) = image::load_from_memory(&bytes) else {
+                    continue; // The card keeps its gradient placeholder.
+                };
+                let thumb = dyn_img
+                    .resize_exact(480, 270, image::imageops::FilterType::Lanczos3)
+                    .to_rgba8();
+                let _ = tx.send(FetchMsg::Thumb(
+                    i,
+                    DecodedThumb {
+                        width: thumb.width(),
+                        height: thumb.height(),
+                        rgba: thumb.into_raw(),
+                    },
+                ));
+            }
+        });
+    }
+
+    fn ui(&mut self, ctx: &egui::Context) {
+        // The look comes from the settings (Twilight by default); the theme
+        // module maps its tokens onto egui's style before anything is drawn.
+        let look = theme::Theme::from_mode(self.settings.theme);
+        ctx.style_mut(|style| look.apply(style));
+
+        // Top bar: the logo, the app name, the clock, and the theme toggle.
+        egui::TopBottomPanel::top("header")
+            .frame(
+                egui::Frame::none()
+                    .fill(look.surface)
+                    .inner_margin(theme::margin(look.space_2, 10.0)),
+            )
+            .show(ctx, |ui| {
+                components::header(ui, &look, self);
+            });
+
+        // Status line at the bottom: the app's honest one-line status.
+        egui::TopBottomPanel::bottom("status")
+            .frame(
+                egui::Frame::none()
+                    .fill(look.surface)
+                    .inner_margin(theme::margin(16.0, 7.0)),
+            )
+            .show(ctx, |ui| {
+                components::status_bar(ui, &look, self);
+            });
+
+        // The sidebar content (source card, today's info, actions, toggles)
+        // lives in components::sidebar_controls and is placed by the
+        // responsive layout in the central panel below.
+
+        // Centre: the picture itself.
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(look.canvas)
+                    .inner_margin(egui::Margin::same(look.space_2)),
+            )
+            .show(ctx, |ui| {
+                if components::is_wide_layout(ui.available_width()) {
+                    // Two columns: the picture column expands, the sidebar is
+                    // capped at 340px and scrolls inside its own frame.
+                    let panel_h = ui.available_height();
+                    ui.horizontal_top(|ui| {
+                        let side_w = 340.0;
+                        let left_w = (ui.available_width() - side_w - look.space_2).max(240.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(left_w);
+                            components::wallpaper_hero(ui, &look, self);
+                            ui.add_space(look.space_3);
+                            components::recent_strip(ui, &look, self);
+                        });
+                        ui.add_space(look.space_2);
+                        egui::Frame::none()
+                            .fill(look.surface)
+                            .stroke(egui::Stroke::new(1.0_f32, look.border))
+                            .rounding(look.radius_lg)
+                            .inner_margin(egui::Margin::same(look.space_2))
+                            .show(ui, |ui| {
+                                ui.set_width(side_w - 32.0);
+                                // Fill the panel height (minus the frame's own
+                                // inner margins) so the sidebar reaches the
+                                // bottom of the window.
+                                ui.set_min_height((panel_h - 2.0 * look.space_2).max(240.0));
+                                egui::ScrollArea::vertical()
+                                    .id_salt("sidebar_scroll")
+                                    .show(ui, |ui| {
+                                        // Frames and scroll areas inherit the
+                                        // parent's layout — pin the vertical stack.
+                                        ui.with_layout(
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                components::sidebar_controls(ui, &look, self);
+                                            },
+                                        );
+                                    });
+                            });
+                    });
+                } else {
+                    // Below the breakpoint everything stacks, and the whole
+                    // column scrolls so nothing is ever clipped.
+                    ui.vertical(|ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("stacked_main")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                components::wallpaper_hero(ui, &look, self);
+                                ui.add_space(look.space_3);
+                                components::recent_strip(ui, &look, self);
+                                ui.add_space(look.space_3);
+                                egui::Frame::none()
+                                    .fill(look.surface)
+                                    .stroke(egui::Stroke::new(1.0_f32, look.border))
+                                    .rounding(look.radius_lg)
+                                    .inner_margin(egui::Margin::same(look.space_2))
+                                    .show(ui, |ui| {
+                                        ui.with_layout(
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                components::sidebar_controls(ui, &look, self);
+                                            },
+                                        );
+                                    });
+                            });
+                    });
+                }
+            });
+    }
+
+    pub(crate) fn set_wallpaper_clicked(&mut self) {
+        match &self.wallpaper_path {
+            Some(path) => self.set_wallpaper_async(path.clone()),
+            None => self.status = "No picture yet — wait for it to load.".into(),
+        }
+    }
+
+    /// Change the desktop wallpaper on a worker thread: Windows broadcasts the
+    /// change and can block for a moment, so the window must not wait for it.
+    fn set_wallpaper_async(&mut self, path: PathBuf) {
+        self.status = "Setting your wallpaper…".into();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let msg = match set_desktop_wallpaper(&path) {
+                Ok(()) => "Wallpaper is set on your desktop.".to_string(),
+                Err(e) => format!("Could not set the wallpaper: {e}"),
+            };
+            let _ = tx.send(FetchMsg::Status(msg));
+        });
+    }
+}
+
+impl eframe::App for WallpaperApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame_count += 1;
+        self.poll_messages(ctx);
+        self.ui(ctx);
+
+        // Follow the theme with the window chrome: a dark title bar and a
+        // dark taskbar for Twilight, light for Daybreak, so the whole desktop
+        // blends into the app's look. Applied off the UI thread — the
+        // registry write and the Explorer broadcast can take a moment.
+        if self.last_chrome != Some(self.settings.theme) {
+            self.last_chrome = Some(self.settings.theme);
+            let dark = self.settings.theme == theme::ThemeMode::Twilight;
+            std::thread::spawn(move || apply_window_chrome(dark));
+        }
+
+        // Keep drawing even when the window is not focused (needed for
+        // screenshots): repaint quickly while loading, gently when idle, so
+        // clicks and window moves stay smooth.
+        let delay = match self.state {
+            LoadState::Loading => 100,
+            _ => 250,
+        };
+        ctx.request_repaint_after(Duration::from_millis(delay));
+
+        // Wait for the picture to actually arrive before saving, so the
+        // screenshot shows the finished window, not just the spinner.
+        let not_loading = !matches!(self.state, LoadState::Loading);
+        if self.frame_count >= 120 && not_loading {
+            if let Some(path) = self.screenshot_path.clone() {
+                if let Some(hwnd) = find_own_window() {
+                    if capture_window(hwnd, &path).is_ok() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Data fetching
+
+pub(crate) fn spawn_fetch(tx: Sender<FetchMsg>) {
+    std::thread::spawn(move || {
+        match fetch_archive() {
+            Ok(entries) => {
+                let _ = tx.send(FetchMsg::List(entries));
+            }
+            Err(_) => {
+                // Offline: show the app's own picture instead.
+                let _ = tx.send(FetchMsg::List(builtin_entries()));
+            }
+        }
+    });
+}
+
+/// Watch the clock in the background: when the day changes, ask for a fresh
+/// picture — the same daily behaviour the installed app has with its
+/// BingWallpaper_DailyCheck task.
+fn spawn_daily_watcher(tx: Sender<FetchMsg>) {
+    std::thread::spawn(move || {
+        let mut last = today_yyyymmdd();
+        let mut ticks = 0u32;
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+            ticks += 1;
+            let now = today_yyyymmdd();
+            if now != last {
+                last = now.clone();
+                let _ = tx.send(FetchMsg::DailyRefresh(now));
+                ticks = 0;
+            } else if ticks >= 15 {
+                // Every 15 minutes, nudge the app to look for a newer picture.
+                ticks = 0;
+                let _ = tx.send(FetchMsg::CheckFeed);
+            }
+        }
+    });
+}
+
+fn fetch_archive() -> Result<Vec<ImageEntry>, String> {
+    let resp = ureq::get(ARCHIVE_URL)
+        .set("User-Agent", "VistaShift/1.0")
+        .timeout(Duration::from_secs(10))
+        .call()
+        .map_err(|e| e.to_string())?;
+    let body = resp.into_string().map_err(|e| e.to_string())?;
+    parse_archive(&body)
+}
+
+/// Turn Bing's feed response into picture entries. Split from the download so
+/// the parsing can be tested without the internet.
+pub fn parse_archive(body: &str) -> Result<Vec<ImageEntry>, String> {
+    let json: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("bad response: {e}"))?;
+    let images = json["images"]
+        .as_array()
+        .ok_or_else(|| "no pictures in the response".to_string())?;
+    let mut entries = Vec::new();
+    for im in images {
+        let url_path = im["url"].as_str().unwrap_or("");
+        // The picture is featured on its startdate; enddate is the next day,
+        // which is what made pictures look like they belonged to yesterday.
+        let date = im["startdate"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| im["enddate"].as_str())
+            .unwrap_or("")
+            .to_string();
+        entries.push(ImageEntry {
+            title: im["title"].as_str().unwrap_or("Untitled").to_string(),
+            copyright: im["copyright"].as_str().unwrap_or("").to_string(),
+            url: format!("https://www.bing.com{url_path}"),
+            date,
+            scene: None,
+        });
+    }
+    if entries.is_empty() {
+        return Err("no pictures in the response".into());
+    }
+    Ok(entries)
+}
+
+fn download_image(url: &str) -> Result<Vec<u8>, String> {
+    let resp = ureq::get(url)
+        .set("User-Agent", "VistaShift/1.0")
+        .timeout(Duration::from_secs(20))
+        .call()
+        .map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut resp.into_reader(), &mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.is_empty() {
+        return Err("empty picture".into());
+    }
+    Ok(buf)
+}
+
+/// Bing resizes its pictures with the `rs` parameter — a small size keeps the
+/// strip's previews quick to load without blurring them on high-DPI screens.
+pub(crate) fn thumbnail_url(url: &str) -> String {
+    if url.is_empty() {
+        return String::new();
+    }
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}rs=480x270")
+}
+
+/// Decode and save a downloaded picture. Runs on a worker thread.
+fn decode_picture(bytes: &[u8], date: &str, data_dir: &Path) -> Result<DecodedImage, String> {
+    let dyn_img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let rgba = dyn_img.to_rgba8();
+    let stamp = if date.len() == 8 {
+        date.to_string()
+    } else {
+        today_yyyymmdd()
+    };
+    let saved_to = data_dir.join(format!("wallpaper_{stamp}.jpg"));
+    let _ = std::fs::create_dir_all(data_dir);
+    let _ = std::fs::write(&saved_to, bytes);
+    Ok(DecodedImage {
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba: rgba.into_raw(),
+        saved_to,
+    })
+}
+
+/// The app's own picture, used when Bing's feed cannot be reached: a soft
+/// mountain scene at first light.
+pub fn builtin_entries() -> Vec<ImageEntry> {
+    let today = chrono::Local::now().date_naive();
+    vec![ImageEntry {
+        title: "Mountain at first light".into(),
+        copyright: "Drawn by VistaShift — the offline stand-in for Bing's daily picture".into(),
+        url: String::new(),
+        date: today.format("%Y%m%d").to_string(),
+        scene: Some(Scene::Mountain),
+    }]
+}
+
+/// Pick the picture to show: the one that belongs to the local day, or the
+/// app's own picture when the feed is unreachable.
+///
+/// Bing's feed can run a day ahead of the local calendar (it publishes
+/// tomorrow's picture early) or a day behind (today's picture appears late),
+/// so "the newest entry" is not always "today's picture". The picture that
+/// belongs to the local day wins first.
+pub fn choose_entry<'a>(
+    feed: &'a [ImageEntry],
+    builtin: &'a [ImageEntry],
+    today: &str,
+) -> Option<&'a ImageEntry> {
+    todays_entry(feed, today).or_else(|| builtin.first())
+}
+
+/// The picture that belongs to the local date:
+/// 1. the entry whose featured day is exactly today;
+/// 2. otherwise the newest entry that is not in the future;
+/// 3. otherwise the first entry (the whole feed is future-dated).
+fn todays_entry<'a>(entries: &'a [ImageEntry], today: &str) -> Option<&'a ImageEntry> {
+    if let Some(e) = entries.iter().find(|e| e.date == today) {
+        return Some(e);
+    }
+    if let Some(e) = entries
+        .iter()
+        .filter(|e| !e.date.is_empty() && e.date.as_str() <= today)
+        .max_by(|a, b| a.date.cmp(&b.date))
+    {
+        return Some(e);
+    }
+    entries.first()
+}
+
+/// The info card's heading, matching what the picture really is.
+pub fn heading_for(entry: &ImageEntry, today: &str) -> &'static str {
+    if entry.date == today {
+        "Today's picture"
+    } else {
+        "Picture info"
+    }
+}
+
+/// The status line for the newest feed picture — honest about whether
+/// today's picture is published yet.
+fn latest_status(entry: &ImageEntry, today: &str) -> String {
+    if entry.date.is_empty() {
+        return "Picture ready.".into();
+    }
+    if entry.date == today {
+        format!(
+            "Today's picture ({}) is on Bing — setting it on your desktop.",
+            pretty_date(&entry.date)
+        )
+    } else if entry.date.as_str() < today {
+        format!(
+            "Bing hasn't published today's picture yet — showing the newest one ({}) for now. The app switches over by itself as soon as today's appears.",
+            pretty_date(&entry.date)
+        )
+    } else {
+        format!(
+            "Bing's feed runs ahead — its newest picture is for {}. The app shows the one for your date ({}) instead.",
+            pretty_date(&entry.date),
+            pretty_date(today)
+        )
+    }
+}
+
+/// A pleasant generated gradient, used when there is no picture to download.
+fn gradient_bytes() -> Vec<u8> {
+    let img = image::RgbImage::from_fn(1920, 1080, |_, y| {
+        let t = y as f32 / 1080.0;
+        image::Rgb([
+            (30.0 + t * 30.0) as u8,
+            (45.0 + t * 95.0) as u8,
+            (95.0 + t * 75.0) as u8,
+        ])
+    });
+    let mut buf = Vec::new();
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Jpeg)
+        .ok();
+    buf
+}
+
+// ---------------------------------------------------------------------------
+// Pictures the app draws itself
+
+/// A picture the app draws for an entry without a download: a soft mountain
+/// scene — warm pink-lit peaks above a snowy spruce forest.
+fn scene_bytes(scene: Scene) -> Vec<u8> {
+    let img = match scene {
+        Scene::Mountain => mountain_image(),
+    };
+    let mut buf = Vec::new();
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Jpeg)
+        .ok();
+    buf
+}
+
+/// A soft mountain scene: warm pink-lit peaks above a snowy spruce forest.
+fn mountain_image() -> image::RgbImage {
+    image::RgbImage::from_fn(1920, 1080, |x, y| {
+        let xf = x as f64;
+        let yf = y as f64;
+        let ridge = 360.0 + 90.0 * (xf / 260.0).sin() + 45.0 * (xf / 90.0 + 1.2).sin();
+        if yf < ridge {
+            // Sky: pale rose above, softening downwards.
+            let t = yf / 1080.0;
+            image::Rgb([
+                (236.0 - t * 50.0).clamp(0.0, 255.0) as u8,
+                (198.0 - t * 60.0).clamp(0.0, 255.0) as u8,
+                (210.0 - t * 40.0).clamp(0.0, 255.0) as u8,
+            ])
+        } else if yf < ridge + 260.0 {
+            // Sunlit peaks: warm pink and orange, brighter near the ridge.
+            let d = (yf - ridge) / 260.0;
+            image::Rgb([
+                (252.0 - d * 70.0).clamp(0.0, 255.0) as u8,
+                (168.0 - d * 70.0).clamp(0.0, 255.0) as u8,
+                (148.0 - d * 55.0).clamp(0.0, 255.0) as u8,
+            ])
+        } else {
+            // Snowy spruce forest: deep green with a lighter snow speckle.
+            let speckle = 16.0 * (xf / 24.0).sin() * (yf / 30.0).sin();
+            image::Rgb([
+                (54.0 + speckle).clamp(0.0, 255.0) as u8,
+                (86.0 + speckle).clamp(0.0, 255.0) as u8,
+                (76.0 + speckle).clamp(0.0, 255.0) as u8,
+            ])
+        }
+    })
+}
+
+/// Today's date as yyyymmdd, in the local time zone.
+pub fn today_yyyymmdd() -> String {
+    chrono::Local::now().format("%Y%m%d").to_string()
+}
+
+/// The local date, time and time-zone offset, shown in the top bar so the
+/// person can see the app follows the local clock rather than a fixed one —
+/// the kind of thing that makes a wallpaper look a day old or switch over at
+/// the wrong hour.
+pub(crate) fn local_clock_line() -> String {
+    let now = chrono::Local::now();
+    format!(
+        "Your laptop: {} · UTC{}",
+        now.format("%a %b %d, %Y %H:%M"),
+        now.format("%:z")
+    )
+}
+
+pub fn pretty_date(raw: &str) -> String {
+    if raw.len() == 8 {
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(raw, "%Y%m%d") {
+            return d.format("%b %d, %Y").to_string();
+        }
+    }
+    if raw.is_empty() {
+        "Today".into()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn data_dir() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        PathBuf::from(appdata).join("VistaShift")
+    } else {
+        PathBuf::from("wallpapers")
+    }
+}
+
+/// The file where the app remembers the settings.
+fn settings_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("settings.json")
+}
+
+fn load_settings(data_dir: &Path) -> Settings {
+    std::fs::read_to_string(settings_path(data_dir))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
+        .unwrap_or_else(Settings::default)
+}
+
+pub fn save_settings(data_dir: &Path, settings: &Settings) {
+    if let Ok(json) = serde_json::to_string_pretty(settings) {
+        let _ = std::fs::write(settings_path(data_dir), json);
+    }
+}
+
+/// Start (or stop) the app running when Windows starts, the same way the
+/// installed wallpaper app keeps its own autostart entry in the registry.
+pub(crate) fn apply_autostart(enabled: bool) {
+    #[cfg(windows)]
+    {
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        if enabled {
+            if let Ok(exe) = std::env::current_exe() {
+                let value = format!("\"{}\"", exe.display());
+                let _ = std::process::Command::new("reg")
+                    .args([
+                        "add",
+                        key,
+                        "/v",
+                        "VistaShift",
+                        "/t",
+                        "REG_SZ",
+                        "/d",
+                        &value,
+                        "/f",
+                    ])
+                    .status();
+            }
+        } else {
+            let _ = std::process::Command::new("reg")
+                .args(["delete", key, "/v", "VistaShift", "/f"])
+                .status();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows integration
+
+/// Make the Windows chrome follow the theme: the title bar goes dark for
+/// Twilight (light for Daybreak) through DWM, and the taskbar's light/dark
+/// preference is synced, so the strip at the bottom of the screen blends
+/// into the same look instead of clashing with it.
+fn apply_window_chrome(dark: bool) {
+    #[cfg(windows)]
+    {
+        // 1. The title bar itself.
+        if let Some(hwnd) = find_own_window() {
+            let hwnd = hwnd as winapi::shared::windef::HWND;
+            let on: i32 = if dark { 1 } else { 0 };
+            unsafe {
+                // DWMWA_USE_IMMERSIVE_DARK_MODE: attribute 20 on modern
+                // builds, 19 on older ones — setting either is harmless.
+                for attribute in [20u32, 19u32] {
+                    let _ = winapi::um::dwmapi::DwmSetWindowAttribute(
+                        hwnd,
+                        attribute,
+                        &on as *const i32 as *const winapi::ctypes::c_void,
+                        std::mem::size_of::<i32>() as u32,
+                    );
+                }
+            }
+        }
+
+        // 2. The taskbar: Windows keeps its light/dark preference in the
+        //    per-user registry; set it and tell Explorer to re-read it.
+        let value = if dark { "0" } else { "1" };
+        for key in ["AppsUseLightTheme", "SystemUsesLightTheme"] {
+            let _ = std::process::Command::new("reg")
+                .args([
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                    "/v",
+                    key,
+                    "/t",
+                    "REG_DWORD",
+                    "/d",
+                    value,
+                    "/f",
+                ])
+                .status();
+        }
+        broadcast_imersive_color_change();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dark;
+    }
+}
+
+/// Nudge Explorer to re-read the light/dark preference right away, instead of
+/// waiting for the next logon.
+fn broadcast_imersive_color_change() {
+    #[cfg(windows)]
+    {
+        use winapi::um::winuser::{
+            SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+        };
+        let setting: Vec<u16> = "ImmersiveColorSet"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                0 as _,
+                setting.as_ptr() as _,
+                SMTO_ABORTIFHUNG,
+                500,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+}
+
+fn set_desktop_wallpaper(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let wide: Vec<u16> = path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            #[link(name = "user32")]
+            extern "system" {
+                fn SystemParametersInfoW(
+                    uiAction: u32,
+                    uiParam: u32,
+                    pvParam: *mut std::os::raw::c_void,
+                    fWinIni: u32,
+                ) -> i32;
+            }
+            const SPI_SETDESKWALLPAPER: u32 = 20;
+            const SPIF_UPDATEINIFILE: u32 = 0x01;
+            const SPIF_SENDCHANGE: u32 = 0x02;
+            if SystemParametersInfoW(
+                SPI_SETDESKWALLPAPER,
+                0,
+                wide.as_ptr() as *mut std::os::raw::c_void,
+                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+            ) != 0
+            {
+                Ok(())
+            } else {
+                Err("Windows refused the wallpaper change".into())
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("Changing the wallpaper is only implemented for Windows".into())
+    }
+}
+
+pub(crate) fn open_url(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+/// Find the app's own window by its title (used for the screenshot option
+/// and for theming the title bar).
+fn find_own_window() -> Option<isize> {
+    #[cfg(windows)]
+    {
+        use winapi::um::winuser::FindWindowW;
+        let title: Vec<u16> = APP_TITLE
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+            if hwnd.is_null() {
+                None
+            } else {
+                Some(hwnd as isize)
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Copy the window's pixels into a PNG file.
+fn capture_window(hwnd: isize, out: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use winapi::shared::windef::RECT;
+        use winapi::um::wingdi::*;
+        use winapi::um::winuser::{GetWindowDC, ReleaseDC};
+
+        unsafe {
+            let hwnd = hwnd as winapi::shared::windef::HWND;
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if winapi::um::winuser::GetWindowRect(hwnd, &mut rect) == 0 {
+                return Err("GetWindowRect failed".into());
+            }
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            if w <= 0 || h <= 0 {
+                return Err("window has no size yet".into());
+            }
+            let (w, h) = (w as u32, h as u32);
+
+            let hdc_win = GetWindowDC(hwnd as *mut _);
+            let hdc_mem = CreateCompatibleDC(hdc_win);
+            let hbm = CreateCompatibleBitmap(hdc_win, w as i32, h as i32);
+            let old = SelectObject(hdc_mem, hbm as *mut _);
+            BitBlt(hdc_mem, 0, 0, w as i32, h as i32, hdc_win, 0, 0, SRCCOPY);
+
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32), // top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [RGBQUAD {
+                    rgbBlue: 0,
+                    rgbGreen: 0,
+                    rgbRed: 0,
+                    rgbReserved: 0,
+                }; 1],
+            };
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            GetDIBits(
+                hdc_mem,
+                hbm,
+                0,
+                h,
+                buf.as_mut_ptr() as *mut _,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+
+            SelectObject(hdc_mem, old);
+            DeleteObject(hbm as *mut _);
+            DeleteDC(hdc_mem);
+            ReleaseDC(hwnd as *mut _, hdc_win);
+
+            // BGRA -> RGB
+            let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+            for px in buf.chunks_exact(4) {
+                rgb.push(px[2]);
+                rgb.push(px[1]);
+                rgb.push(px[0]);
+            }
+            let img = image::RgbImage::from_raw(w, h, rgb)
+                .ok_or_else(|| "could not build the image".to_string())?;
+            img.save(out).map_err(|e| format!("could not save PNG: {e}"))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, out);
+        Err("Screenshots of the window are only implemented for Windows".into())
+    }
+}
+
+fn parse_screenshot_arg(args: &[String]) -> Option<PathBuf> {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--screenshot" {
+            if let Some(p) = it.next() {
+                return Some(PathBuf::from(p));
+            }
+        }
+    }
+    None
+}
+
+/// The VistaShift mark — the stacked wallpaper cards with the refresh arrow —
+/// for the window and taskbar. The icon-only logo is embedded at compile time
+/// and resized once at startup, so the exe needs no image files beside it.
+fn logo_pixels(side: u32) -> Option<(u32, u32, Vec<u8>)> {
+    const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
+    let img = image::load_from_memory(LOGO_PNG).ok()?;
+    let resized = img.resize_exact(side, side, image::imageops::FilterType::Lanczos3);
+    let rgba = resized.to_rgba8();
+    Some((side, side, rgba.into_raw()))
+}
+
+pub fn app_icon() -> std::sync::Arc<egui::IconData> {
+    match logo_pixels(64) {
+        Some((w, h, rgba)) => std::sync::Arc::new(egui::IconData {
+            rgba,
+            width: w,
+            height: h,
+        }),
+        None => std::sync::Arc::new(egui::IconData::default()),
+    }
+}
+
+/// Parse a "1280x800" style window-size string. Used by the VISTASHIFT_WINDOW
+/// environment override.
+pub fn parse_window_size(raw: &str) -> Option<(u32, u32)> {
+    let (w, h) = raw.split_once('x')?;
+    let w = w.trim().parse().ok()?;
+    let h = h.trim().parse().ok()?;
+    if w >= 320 && h >= 240 {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+
+/// Build the window and run the app. The thin `main.rs` only calls this, so
+/// the whole app can be tested without launching a window.
+pub fn run() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let screenshot_path = parse_screenshot_arg(&args);
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1000.0, 640.0])
+        .with_min_inner_size([760.0, 480.0])
+        .with_icon(app_icon());
+
+    // An optional window-size override, handy for checking the layout at
+    // different sizes:  VISTASHIFT_WINDOW=1280x800
+    if let Ok(size) = std::env::var("VISTASHIFT_WINDOW") {
+        if let Some((w, h)) = parse_window_size(&size) {
+            viewport = viewport.with_inner_size([w as f32, h as f32]);
+        }
+    }
+
+    if screenshot_path.is_some() {
+        // Do not take focus away from whatever the person is doing.
+        viewport = viewport.with_active(false);
+        #[cfg(windows)]
+        {
+            // Stay behind other windows but keep drawing.
+            viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
+        }
+    }
+
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        APP_TITLE,
+        options,
+        Box::new(move |cc| {
+            Ok(Box::new(WallpaperApp::new(
+                cc.egui_ctx.clone(),
+                screenshot_path.clone(),
+            )))
+        }),
+    )
+}

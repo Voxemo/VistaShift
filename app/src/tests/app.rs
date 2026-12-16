@@ -1,0 +1,350 @@
+//! Tests for the crate root (`lib.rs`): dates, the Bing feed, picture
+//! choice, headings and status lines, settings, the screenshot option,
+//! generated pictures, saving a picture, and branding.
+
+use crate::*;
+use std::path::PathBuf;
+
+/// A private folder for one test, so tests never touch each other.
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir()
+        .join("vista-shift-tests")
+        .join(name);
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// A small picture entry for the choice/heading tests.
+fn entry(title: &str, date: &str, scene: Option<Scene>) -> ImageEntry {
+    ImageEntry {
+        title: title.into(),
+        copyright: String::new(),
+        url: String::new(),
+        date: date.into(),
+        scene,
+    }
+}
+
+// ---- 1. dates ------------------------------------------------------------
+
+#[test]
+fn today_is_eight_digits() {
+    let t = today_yyyymmdd();
+    assert_eq!(t.len(), 8);
+    assert!(t.chars().all(|c| c.is_ascii_digit()));
+}
+
+#[test]
+fn pretty_date_formats_a_valid_day() {
+    assert_eq!(pretty_date("20261216"), "Dec 16, 2026");
+}
+
+#[test]
+fn pretty_date_without_a_date_says_today() {
+    assert_eq!(pretty_date(""), "Today");
+}
+
+#[test]
+fn pretty_date_passes_an_unknown_shape_through() {
+    assert_eq!(pretty_date("soon"), "soon");
+}
+
+// ---- 2. feed parsing (no internet needed) --------------------------------
+
+const SAMPLE_FEED: &str = r#"{
+    "images": [
+        {"title": "Snowy pines", "copyright": "(c) Someone", "url": "/th?id=OHR.Pines", "startdate": "20261216", "enddate": "20261217"},
+        {"title": "", "copyright": "", "url": "/th?id=OHR.B", "startdate": "", "enddate": "20261215"},
+        {"url": "/th?id=OHR.C"}
+    ]
+}"#;
+
+#[test]
+fn feed_parse_reads_title_credit_and_date() {
+    let entries = parse_archive(SAMPLE_FEED).unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].title, "Snowy pines");
+    assert_eq!(entries[0].copyright, "(c) Someone");
+    assert_eq!(entries[0].date, "20261216");
+    assert!(entries[0].url.starts_with("https://www.bing.com/"));
+}
+
+#[test]
+fn feed_parse_falls_back_to_enddate_when_startdate_missing() {
+    let entries = parse_archive(SAMPLE_FEED).unwrap();
+    assert_eq!(entries[1].date, "20261215");
+}
+
+#[test]
+fn feed_parse_fills_defaults_for_missing_fields() {
+    let entries = parse_archive(SAMPLE_FEED).unwrap();
+    assert_eq!(entries[2].title, "Untitled");
+    assert_eq!(entries[2].date, "");
+    assert_eq!(entries[2].copyright, "");
+}
+
+#[test]
+fn feed_parse_rejects_a_response_with_no_pictures() {
+    assert!(parse_archive(r#"{"images": []}"#).is_err());
+    assert!(parse_archive("not json at all").is_err());
+    assert!(parse_archive("{}").is_err());
+}
+
+#[test]
+fn thumbnail_url_appends_the_bing_resize_parameter() {
+    let url = thumbnail_url("https://www.bing.com/th?id=OHR.Pines");
+    assert_eq!(url, "https://www.bing.com/th?id=OHR.Pines&rs=480x270");
+    // A URL that already has query parameters keeps them.
+    let url = thumbnail_url("https://www.bing.com/th?a=1&b=2");
+    assert_eq!(url, "https://www.bing.com/th?a=1&b=2&rs=480x270");
+    // An empty URL stays empty.
+    assert_eq!(thumbnail_url(""), "");
+}
+
+// ---- 3. the picture choice ------------------------------------------------
+
+#[test]
+fn today_uses_the_newest_feed_picture() {
+    let feed = vec![entry("A", "20261216", None), entry("B", "20261215", None)];
+    let builtin = builtin_entries();
+    let chosen = choose_entry(&feed, &builtin, "20261216").unwrap();
+    assert_eq!(chosen.title, "A");
+}
+
+#[test]
+fn today_prefers_the_local_day_when_the_feed_is_ahead() {
+    // The feed's newest picture is for tomorrow, while today's picture sits
+    // further down: the picture for the local day must win.
+    let feed = vec![
+        entry("Tomorrow", "20261217", None),
+        entry("Today", "20261216", None),
+        entry("Yesterday", "20261215", None),
+    ];
+    let builtin = builtin_entries();
+    let chosen = choose_entry(&feed, &builtin, "20261216").unwrap();
+    assert_eq!(
+        chosen.title, "Today",
+        "the picture for the laptop's date must win, not the newest entry"
+    );
+}
+
+#[test]
+fn today_falls_back_to_the_newest_past_picture_when_bing_is_late() {
+    let feed = vec![entry("Dec15", "20261215", None), entry("Dec14", "20261214", None)];
+    let builtin = builtin_entries();
+    let chosen = choose_entry(&feed, &builtin, "20261216").unwrap();
+    assert_eq!(chosen.title, "Dec15");
+}
+
+#[test]
+fn today_falls_back_to_the_generated_scene_when_offline() {
+    let feed: Vec<ImageEntry> = Vec::new();
+    let builtin = builtin_entries();
+    let chosen = choose_entry(&feed, &builtin, "20261216").unwrap();
+    assert_eq!(chosen.scene, Some(Scene::Mountain));
+}
+
+#[test]
+fn builtin_fallback_is_a_single_mountain_scene() {
+    let builtin = builtin_entries();
+    assert_eq!(builtin.len(), 1);
+    assert_eq!(builtin[0].scene, Some(Scene::Mountain));
+    assert_eq!(builtin[0].date.len(), 8, "the fallback is dated today");
+}
+
+// ---- 4. headings and status lines ------------------------------------------
+
+#[test]
+fn heading_says_today_when_the_picture_is_todays() {
+    let e = entry("X", &today_yyyymmdd(), None);
+    assert_eq!(heading_for(&e, &today_yyyymmdd()), "Today's picture");
+}
+
+#[test]
+fn heading_says_picture_info_for_an_older_picture() {
+    let e = entry("X", "20260101", None);
+    assert_eq!(heading_for(&e, &today_yyyymmdd()), "Picture info");
+}
+
+#[test]
+fn status_explains_a_feed_that_runs_ahead() {
+    let e = entry("X", "20261217", None);
+    let s = latest_status(&e, "20261216");
+    assert!(s.contains("runs ahead"));
+}
+
+#[test]
+fn status_explains_a_picture_that_is_not_todays_yet() {
+    let e = entry("X", "20261215", None);
+    let s = latest_status(&e, &today_yyyymmdd());
+    assert!(s.contains("hasn't published today's picture"));
+}
+
+#[test]
+fn status_celebrates_a_picture_that_is_todays() {
+    let e = entry("X", &today_yyyymmdd(), None);
+    let s = latest_status(&e, &today_yyyymmdd());
+    assert!(s.contains("Today's picture"));
+}
+
+// ---- 5. settings -----------------------------------------------------------
+
+#[test]
+fn settings_default_with_the_browser_off() {
+    let s = Settings::default();
+    assert!(!s.open_in_browser, "the essential settings are off");
+    assert!(s.show_info_in_app);
+    assert!(s.auto_set_wallpaper);
+    assert!(!s.start_with_windows);
+    assert!(s.auto_daily_update);
+}
+
+#[test]
+fn settings_survive_a_save_and_load() {
+    let dir = temp_dir("settings-roundtrip");
+    let mut s = Settings::default();
+    s.open_in_browser = true;
+    s.start_with_windows = true;
+    save_settings(&dir, &s);
+    let loaded = load_settings(&dir);
+    assert_eq!(loaded, s);
+}
+
+#[test]
+fn missing_settings_file_falls_back_to_defaults() {
+    let dir = temp_dir("settings-missing");
+    let loaded = load_settings(&dir);
+    assert_eq!(loaded, Settings::default());
+}
+
+#[test]
+fn partial_settings_fill_the_rest_with_defaults() {
+    let dir = temp_dir("settings-partial");
+    let _ = std::fs::write(settings_path(&dir), r#"{"open_in_browser": true}"#);
+    let loaded = load_settings(&dir);
+    assert!(loaded.open_in_browser);
+    assert!(loaded.show_info_in_app);
+    assert!(loaded.auto_daily_update);
+}
+
+#[test]
+fn theme_roundtrips_through_the_settings_file() {
+    let dir = temp_dir("theme-roundtrip");
+    let mut s = Settings::default();
+    assert_eq!(s.theme, theme::ThemeMode::Twilight);
+    s.theme = theme::ThemeMode::Daybreak;
+    save_settings(&dir, &s);
+    let loaded = load_settings(&dir);
+    assert_eq!(loaded.theme, theme::ThemeMode::Daybreak);
+}
+
+#[test]
+fn an_old_settings_file_without_a_theme_still_loads() {
+    let dir = temp_dir("theme-old-file");
+    let _ = std::fs::write(settings_path(&dir), r#"{"open_in_browser": true}"#);
+    let s = load_settings(&dir);
+    assert!(s.open_in_browser);
+    assert_eq!(s.theme, theme::ThemeMode::default());
+}
+
+// ---- 6. the screenshot option -----------------------------------------------
+
+#[test]
+fn screenshot_option_is_understood() {
+    let args = vec![
+        "vista-shift.exe".to_string(),
+        "--screenshot".to_string(),
+        "out.png".to_string(),
+    ];
+    assert_eq!(parse_screenshot_arg(&args), Some(PathBuf::from("out.png")));
+}
+
+#[test]
+fn screenshot_option_without_a_file_is_ignored() {
+    let args = vec!["vista-shift.exe".to_string(), "--screenshot".to_string()];
+    assert_eq!(parse_screenshot_arg(&args), None);
+}
+
+#[test]
+fn running_without_the_option_opens_normally() {
+    let args = vec!["vista-shift.exe".to_string()];
+    assert_eq!(parse_screenshot_arg(&args), None);
+}
+
+// ---- 7. generated pictures ---------------------------------------------------
+
+#[test]
+fn mountain_scene_saves_as_a_real_picture() {
+    let bytes = scene_bytes(Scene::Mountain);
+    let img = image::load_from_memory(&bytes).unwrap();
+    assert_eq!(img.width(), 1920);
+    assert_eq!(img.height(), 1080);
+}
+
+#[test]
+fn offline_gradient_is_a_real_picture() {
+    let bytes = gradient_bytes();
+    assert!(!bytes.is_empty());
+    assert!(image::load_from_memory(&bytes).is_ok());
+}
+
+// ---- 8. saving a picture -----------------------------------------------------
+
+#[test]
+fn decode_picture_saves_under_the_pictures_date() {
+    let dir = temp_dir("decode-dated");
+    let bytes = scene_bytes(Scene::Mountain);
+    let decoded = decode_picture(&bytes, "20261216", &dir).unwrap();
+    assert_eq!(
+        decoded.saved_to.file_name().unwrap(),
+        "wallpaper_20261216.jpg"
+    );
+    assert!(decoded.saved_to.exists());
+}
+
+#[test]
+fn decode_picture_uses_todays_name_when_the_date_is_odd() {
+    let dir = temp_dir("decode-odd");
+    let bytes = gradient_bytes();
+    let decoded = decode_picture(&bytes, "not-a-date", &dir).unwrap();
+    let name = decoded
+        .saved_to
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    assert!(name.starts_with("wallpaper_") && name.ends_with(".jpg"));
+    assert!(name.contains(&today_yyyymmdd()));
+}
+
+// ---- 9. branding --------------------------------------------------------------
+
+#[test]
+fn app_icon_comes_from_the_embedded_logo() {
+    let icon = app_icon();
+    assert_eq!(icon.width, 64);
+    assert_eq!(icon.height, 64);
+    assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+}
+
+#[test]
+fn the_app_is_called_vistashift() {
+    assert_eq!(APP_TITLE, "VistaShift");
+}
+
+#[test]
+fn the_logo_helper_produces_square_rgba_pixels() {
+    let (w, h, rgba) = logo_pixels(48).expect("logo.png must decode");
+    assert_eq!((w, h), (48, 48));
+    assert_eq!(rgba.len(), 48 * 48 * 4);
+}
+
+// ---- 10. the window-size override ---------------------------------------------
+
+#[test]
+fn window_size_override_is_understood() {
+    assert_eq!(parse_window_size("1280x800"), Some((1280, 800)));
+    assert_eq!(parse_window_size("860 x 640"), Some((860, 640)));
+    assert_eq!(parse_window_size("tiny"), None);
+    assert_eq!(parse_window_size("100x100"), None);
+}

@@ -1,21 +1,22 @@
-//! The four UI pieces from the mockup, composed from `widgets` and `theme`:
+//! The screen sections of VistaShift, composed from `widgets` and `theme`:
 //! the header, the hero preview with its glassmorphic info overlay, the
-//! scrollable "Recent pictures" strip, and the sidebar controls.
+//! scrollable "Recent pictures" strip (with real thumbnails), and the
+//! sidebar controls.
 //!
 //! These functions only read app state and call its existing methods — all
-//! the business logic stays in `main.rs`.
+//! the business logic stays in the crate root (`lib.rs`).
 
 use crate::egui;
 use crate::egui::{Align2, FontId, Layout, Margin, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
 use crate::theme::Theme;
 use crate::widgets::{self, IconKind};
-use crate::{WallpaperApp, WallpaperSource};
+use crate::WallpaperApp;
 
 /// The breakpoint: at or above this width the layout is two columns.
 pub const WIDE_BREAKPOINT: f32 = 900.0;
 
-/// Pure decision used by the coordinator in `main.rs` (and tested here).
+/// Pure decision used by the coordinator in the crate root.
 pub fn is_wide_layout(width: f32) -> bool {
     width >= WIDE_BREAKPOINT
 }
@@ -47,7 +48,7 @@ pub fn header(ui: &mut Ui, theme: &Theme, app: &mut WallpaperApp) {
                     .color(theme.text_primary),
             );
             ui.label(
-                egui::RichText::new("Open source wallpaper refresher")
+                egui::RichText::new("A fresh desktop wallpaper, every day")
                     .size(12.0)
                     .color(theme.text_secondary),
             );
@@ -155,7 +156,7 @@ pub fn wallpaper_hero(ui: &mut Ui, theme: &Theme, app: &mut WallpaperApp) {
                         let today = crate::today_yyyymmdd();
                         let builtin = crate::builtin_entries();
                         if let Some(entry) =
-                            crate::choose_entry(app.source, &app.entries, &builtin, &today)
+                            crate::choose_entry(&app.entries, &builtin, &today)
                         {
                             let heading = crate::heading_for(entry, &today);
                             let overlay_w = (img_rect.width() * 0.62).clamp(240.0, 460.0);
@@ -236,7 +237,8 @@ pub fn wallpaper_hero(ui: &mut Ui, theme: &Theme, app: &mut WallpaperApp) {
 }
 
 // ---------------------------------------------------------------------------
-// Recent strip: horizontally scrollable cards (wheel, drag, arrows).
+// Recent strip: horizontally scrollable cards (wheel, drag, arrows), each
+// showing the actual wallpaper as a thumbnail.
 // ---------------------------------------------------------------------------
 
 pub fn recent_strip(ui: &mut Ui, theme: &Theme, app: &mut WallpaperApp) {
@@ -282,14 +284,17 @@ pub fn recent_strip(ui: &mut Ui, theme: &Theme, app: &mut WallpaperApp) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 for (i, entry) in app.entries.iter().enumerate() {
-                    if recent_card(ui, theme, i == app.selected, entry) {
+                    // The thumbnail arrives asynchronously; until then the
+                    // card keeps its brand-gradient placeholder.
+                    let thumb = app.thumbs.get(&i);
+                    if recent_card(ui, theme, i == app.selected, entry, thumb) {
                         pick = Some(i);
                     }
                 }
             });
         });
 
-    // Selecting a recent picture behaves exactly as before.
+    // Selecting a recent picture loads it into the hero.
     if let Some(i) = pick {
         if let Some(e) = app.entries.get(i).cloned() {
             app.selected = i;
@@ -298,10 +303,19 @@ pub fn recent_strip(ui: &mut Ui, theme: &Theme, app: &mut WallpaperApp) {
     }
 }
 
-/// One card in the recent strip: a gradient preview band, the date, and the
-/// (truncated) title. Selected cards get the accent border.
-fn recent_card(ui: &mut Ui, theme: &Theme, selected: bool, entry: &crate::ImageEntry) -> bool {
-    let (rect, response) = ui.allocate_at_least(Vec2::new(156.0, 86.0), Sense::click());
+/// One card in the recent strip: the wallpaper's actual thumbnail on top,
+/// the date and the (truncated) title below. Selected cards get the accent
+/// border and a check badge. Before a thumbnail has arrived the card shows
+/// the brand gradient as a tasteful placeholder.
+fn recent_card(
+    ui: &mut Ui,
+    theme: &Theme,
+    selected: bool,
+    entry: &crate::ImageEntry,
+    thumb: Option<&egui::TextureHandle>,
+) -> bool {
+    let (rect, response) =
+        ui.allocate_at_least(Vec2::new(170.0, 126.0), Sense::click());
     let painter = ui.painter();
 
     let fill = if selected {
@@ -318,17 +332,29 @@ fn recent_card(ui: &mut Ui, theme: &Theme, selected: bool, entry: &crate::ImageE
     };
     painter.rect(rect, theme.radius_md, fill, stroke);
 
-    // Preview band: the brand gradient, standing in for a thumbnail.
+    // The preview band: the real thumbnail, aspect-fit inside the band.
     let band = Rect::from_min_max(
         Pos2::new(rect.min.x + 10.0, rect.min.y + 10.0),
-        Pos2::new(rect.max.x - 10.0, rect.min.y + 40.0),
+        Pos2::new(rect.max.x - 10.0, rect.min.y + 76.0),
     );
-    widgets::paint_gradient(painter, band, 6.0, theme.cta_from, theme.cta_to);
+    match thumb {
+        Some(texture) => {
+            let [tw, th] = texture.size();
+            let img_rect = widgets::contain_fit(Vec2::new(tw as f32, th as f32), band);
+            egui::Image::from_texture(texture)
+                .rounding(6.0)
+                .paint_at(ui, img_rect);
+        }
+        None => {
+            // Placeholder until the thumbnail arrives: the brand gradient.
+            widgets::paint_gradient(painter, band, 6.0, theme.cta_from, theme.cta_to);
+        }
+    }
 
     if selected {
         // A small check badge marks the selected card at a glance.
         let badge_rect = Rect::from_center_size(
-            Pos2::new(rect.max.x - 18.0, rect.min.y + 18.0),
+            Pos2::new(rect.max.x - 20.0, rect.min.y + 20.0),
             Vec2::splat(20.0),
         );
         painter.circle_filled(badge_rect.center(), 10.0, theme.on_cta);
@@ -342,12 +368,12 @@ fn recent_card(ui: &mut Ui, theme: &Theme, selected: bool, entry: &crate::ImageE
     }
 
     let date = if entry.date.is_empty() {
-        "From your old app".to_string()
+        "Just added".to_string()
     } else {
         crate::pretty_date(&entry.date)
     };
     painter.text(
-        Pos2::new(rect.min.x + 10.0, rect.min.y + 46.0),
+        Pos2::new(rect.min.x + 10.0, rect.min.y + 84.0),
         Align2::LEFT_TOP,
         date,
         FontId::proportional(10.5),
@@ -359,7 +385,7 @@ fn recent_card(ui: &mut Ui, theme: &Theme, selected: bool, entry: &crate::ImageE
         &|s| widgets::measure_text(ui, s, 12.0),
     );
     painter.text(
-        Pos2::new(rect.min.x + 10.0, rect.min.y + 61.0),
+        Pos2::new(rect.min.x + 10.0, rect.min.y + 99.0),
         Align2::LEFT_TOP,
         title,
         FontId::proportional(12.0),
@@ -367,11 +393,11 @@ fn recent_card(ui: &mut Ui, theme: &Theme, selected: bool, entry: &crate::ImageE
     );
 
     let response = response.on_hover_text(&entry.title);
-    widgets_focus_and_click(ui, theme, &response, rect)
+    focus_and_click(ui, theme, &response, rect)
 }
 
 /// Shared focus ring + click handling for painter-drawn cards.
-fn widgets_focus_and_click(
+fn focus_and_click(
     ui: &Ui,
     theme: &Theme,
     response: &egui::Response,
@@ -392,96 +418,54 @@ fn widgets_focus_and_click(
 }
 
 // ---------------------------------------------------------------------------
-// Sidebar: source picker, today's info, actions, automation.
+// Sidebar: today's info, actions, automation.
 // ---------------------------------------------------------------------------
 
-/// The sidebar column: a vertical stack of pickers, info, actions, and
-/// automation toggles. Callers must seat it in a vertical layout (egui 0.29
-/// frames and scroll areas inherit the parent's layout).
+/// The sidebar column: a vertical stack of the picture's info, the actions,
+/// and the automation toggles. Callers must seat it in a vertical layout
+/// (egui 0.29 frames and scroll areas inherit the parent's layout).
 pub fn sidebar_controls(ui: &mut Ui, theme: &Theme, app: &mut WallpaperApp) {
-    // 1. The two wallpaper choices, as selectable cards.
-    widgets::section_title(ui, theme, "Choose a wallpaper");
+    // 1. Today's picture — what is on the desktop right now.
+    widgets::section_title(ui, theme, "Today's picture");
     ui.add_space(theme.space_1);
-    if widgets::source_card(
-        ui,
-        theme,
-        app.source == WallpaperSource::TodayBing,
-        IconKind::Image,
-        "Today — from Bing",
-        "Bing's daily picture, refreshed every day",
-        "Bing's daily picture, refreshed every day",
-    ) {
-        app.switch_source(WallpaperSource::TodayBing);
-    }
-    ui.add_space(theme.space_1);
-    if widgets::source_card(
-        ui,
-        theme,
-        app.source == WallpaperSource::OldApp,
-        IconKind::Mountain,
-        "Old — your app",
-        "The bridge scene from your first wallpaper app",
-        "The bridge scene from your first wallpaper app",
-    ) {
-        app.switch_source(WallpaperSource::OldApp);
-    }
-    ui.add_space(theme.space_2);
 
-    // 2. Today's info card (kept inside the app — no browser popup).
-    if app.settings.show_info_in_app {
-        let builtin = crate::builtin_entries();
-        if let Some(entry) =
-            crate::choose_entry(app.source, &app.entries, &builtin, &crate::today_yyyymmdd())
-        {
-            widgets::card(ui, theme, |ui| {
-                ui.label(
-                    egui::RichText::new(crate::heading_for(
-                        entry,
-                        &crate::today_yyyymmdd(),
-                    ))
+    let today = crate::today_yyyymmdd();
+    let builtin = crate::builtin_entries();
+    if let Some(entry) = crate::choose_entry(&app.entries, &builtin, &today) {
+        widgets::card(ui, theme, |ui| {
+            ui.label(
+                egui::RichText::new(crate::heading_for(entry, &today))
                     .strong()
                     .size(14.0)
                     .color(theme.text_primary),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(&entry.title)
-                        .size(13.0)
-                        .color(theme.text_primary),
-                );
-                if !entry.date.is_empty() {
-                    ui.add_space(2.0);
-                    ui.weak(crate::pretty_date(&entry.date));
-                }
-                if !entry.copyright.is_empty() {
-                    ui.weak(format!("Credit: {}", entry.copyright));
-                }
-            });
-            // A short line that explains the chosen source (unchanged wording).
-            match app.source {
-                WallpaperSource::TodayBing => {
-                    let today = crate::today_yyyymmdd();
-                    if !entry.date.is_empty() && entry.date != today {
-                        ui.add_space(4.0);
-                        ui.weak(if entry.date < today {
-                            "Bing publishes the new picture later in the day — this is the newest one available right now, and the app switches over by itself once today's appears."
-                        } else {
-                            "Bing's feed runs ahead of your calendar — this is the newest picture it has, and the app always shows the one for your own date."
-                        });
-                    }
-                }
-                WallpaperSource::OldApp => {
-                    ui.add_space(4.0);
-                    ui.weak(
-                        "Your own choice — kept alongside Bing's daily picture, so you can switch back any time.",
-                    );
-                }
+            );
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(&entry.title)
+                    .size(13.0)
+                    .color(theme.text_primary),
+            );
+            if !entry.date.is_empty() {
+                ui.add_space(2.0);
+                ui.weak(crate::pretty_date(&entry.date));
             }
-            ui.add_space(theme.space_1);
+            if !entry.copyright.is_empty() {
+                ui.weak(format!("Credit: {}", entry.copyright));
+            }
+        });
+        // An honest note when today's picture is not on the feed yet.
+        if !entry.date.is_empty() && entry.date != today {
+            ui.add_space(4.0);
+            ui.weak(if entry.date < today {
+                "Bing publishes the new picture later in the day — this is the newest one available right now, and the app switches over by itself once today's appears."
+            } else {
+                "Bing's feed runs ahead of your calendar — this is the newest picture it has, and the app always shows the one for your own date."
+            });
         }
+        ui.add_space(theme.space_1);
     }
 
-    // 3. Actions.
+    // 2. Actions.
     if widgets::gradient_button(
         ui,
         theme,
@@ -497,31 +481,21 @@ pub fn sidebar_controls(ui: &mut Ui, theme: &Theme, app: &mut WallpaperApp) {
         "Get a new picture",
         Vec2::new(ui.available_width(), 38.0),
     ) {
-        match app.source {
-            WallpaperSource::TodayBing => {
-                if !app.entries.is_empty() {
-                    let next = (app.selected + 1) % app.entries.len();
-                    app.selected = next;
-                    if let Some(e) = app.entries.get(next).cloned() {
-                        app.load_entry(e);
-                    }
-                } else {
-                    app.status = "No pictures to cycle yet — waiting for the feed.".into();
-                }
+        if !app.entries.is_empty() {
+            let next = (app.selected + 1) % app.entries.len();
+            app.selected = next;
+            if let Some(e) = app.entries.get(next).cloned() {
+                app.load_entry(e);
             }
-            WallpaperSource::OldApp => {
-                if let Some(e) = crate::builtin_entries().get(1).cloned() {
-                    app.load_entry(e);
-                    app.status = "Redrew your old wallpaper — the bridge scene.".into();
-                }
-            }
+        } else {
+            app.status = "No pictures to cycle yet — waiting for the feed.".into();
         }
     }
     ui.add_space(theme.space_2);
     ui.separator();
     ui.add_space(theme.space_1);
 
-    // 4. Automation, as toggle switches.
+    // 3. Automation, as toggle switches.
     widgets::section_title(ui, theme, "Automate");
     ui.add_space(4.0);
     widgets::toggle_switch(
@@ -572,9 +546,9 @@ pub fn sidebar_controls(ui: &mut Ui, theme: &Theme, app: &mut WallpaperApp) {
         ui.weak("Info stays inside the app — no browser pops up.");
     }
 
-    // 5. Remember the person's choices between runs (unchanged behaviour:
-    //    any settings change — including the theme toggle in the header —
-    //    is persisted here, and autostart is applied off the UI thread).
+    // 4. Remember the choices between runs: any settings change — including
+    //    the theme toggle in the header — is persisted here, and autostart
+    //    is applied off the UI thread.
     if app.settings != app.last_saved {
         crate::save_settings(&app.data_dir, &app.settings);
         let enabled = app.settings.start_with_windows;
@@ -609,36 +583,4 @@ pub fn status_bar(ui: &mut Ui, theme: &Theme, app: &WallpaperApp) {
                 .color(theme.text_secondary),
         );
     });
-}
-
-// ---------------------------------------------------------------------------
-// Tests.
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wide_layout_kicks_in_at_900px() {
-        assert!(!is_wide_layout(899.0));
-        assert!(is_wide_layout(900.0));
-        assert!(is_wide_layout(1280.0));
-    }
-
-    #[test]
-    fn the_sidebar_is_capped_in_the_wide_range() {
-        // The mockup asks for a 300–360px sidebar; the coordinator uses 340.
-        let sidebar = 340.0;
-        assert!(sidebar >= 300.0 && sidebar <= 360.0);
-    }
-
-    #[test]
-    fn margin_helper_sets_both_sides() {
-        let m = crate::theme::margin(16.0, 10.0);
-        assert_eq!(m.left, 16.0);
-        assert_eq!(m.right, 16.0);
-        assert_eq!(m.top, 10.0);
-        assert_eq!(m.bottom, 10.0);
-    }
 }
