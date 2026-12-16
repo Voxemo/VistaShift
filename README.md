@@ -6,13 +6,26 @@
 
 <p align="center"><em>Open source wallpaper refresher — a fresh desktop background, every day.</em></p>
 
-VistaShift is a small Windows desktop app that keeps your wallpaper up to date:
+<p align="center">
+  <img src="app/assets/screenshot-twilight.png" alt="VistaShift in the dark Twilight theme" width="640">
+  <img src="app/assets/screenshot-daybreak.png" alt="VistaShift in the light Daybreak theme" width="640">
+</p>
 
-- **Today — from Bing.** Fetches Bing's Picture of the Day and sets it as your wallpaper automatically. If Bing hasn't published today's picture yet, it checks back later instead of showing a stale one.
-- **Old — your app.** A built-in bridge scene from the app's first version, always available offline.
-- **Never offline-broken.** If the network fails, a generated gradient wallpaper keeps things looking intentional.
+VistaShift is a small Windows desktop app that keeps your wallpaper up to date — and dresses the whole window in a design of its own:
+
+- **Today — from Bing.** Fetches Bing's Picture of the Day and sets it as your wallpaper automatically. If Bing hasn't published today's picture yet, it shows the newest one available and switches over by itself once today's appears.
+- **Two looks, one identity.** Twilight (dark) and Daybreak (light), switched from the header. The title bar paints itself in the app's colours, so the chrome blends into the design without touching your Windows theme.
+- **Recent pictures, with real thumbnails.** A scrollable strip of the week's wallpapers — wheel, drag or arrow buttons — each card showing the actual picture, and fully keyboard accessible.
+- **Never offline-broken.** If the network fails, a generated wallpaper keeps things looking intentional.
 - **Your settings, remembered.** Show info in the app, open the picture in a browser, auto-set the wallpaper, auto-update daily, and start with Windows — all saved between runs.
 - **Single small exe.** No installer, no runtime to install. The icon and logo are embedded in the binary.
+
+## Design
+
+- An 8px spacing rhythm, 8–12px corner radii, and WCAG AA contrast in both themes.
+- Vector icons drawn with primitives, crisp at any DPI (100–200% scaling).
+- A fluid layout: an expanding main column plus a capped sidebar above ~900px, stacking vertically below it — no clipping, no horizontal scroll.
+- Toggle switches instead of checkboxes, hover/focus/active states on everything, and visible focus rings for full keyboard navigation.
 
 ## Build and run
 
@@ -43,8 +56,12 @@ cd app
 cargo test
 ```
 
-The test suite covers date handling, feed parsing, wallpaper choice, status
-wording, generated scenes, picture saving, and the branding itself.
+The suite lives in its own folders, away from the production modules:
+
+- `app/src/tests/` — unit tests, one file per module: app logic, components, theme tokens, widget helpers.
+- `app/tests/` — integration tests against the public API, used exactly as an outside consumer would.
+
+For layout checks at different sizes, set `VISTASHIFT_WINDOW` before launching (e.g. `1280x800`).
 
 ## License
 
