@@ -1091,8 +1091,18 @@ fn capture_window(hwnd: isize, out: &Path) -> Result<(), String> {
             if winapi::um::winuser::GetWindowRect(hwnd, &mut rect) == 0 {
                 return Err("GetWindowRect failed".into());
             }
-            let w = rect.right - rect.left;
-            let h = rect.bottom - rect.top;
+            // The raw window rect includes the invisible resize borders on
+            // Windows 10/11, where the desktop shows through the capture.
+            // The extended frame bounds are exactly the visible window.
+            let mut visible = rect;
+            let _ = winapi::um::dwmapi::DwmGetWindowAttribute(
+                hwnd,
+                winapi::um::dwmapi::DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut visible as *mut RECT as *mut winapi::ctypes::c_void,
+                std::mem::size_of::<RECT>() as u32,
+            );
+            let w = visible.right - visible.left;
+            let h = visible.bottom - visible.top;
             if w <= 0 || h <= 0 {
                 return Err("window has no size yet".into());
             }
@@ -1102,7 +1112,12 @@ fn capture_window(hwnd: isize, out: &Path) -> Result<(), String> {
             let hdc_mem = CreateCompatibleDC(hdc_win);
             let hbm = CreateCompatibleBitmap(hdc_win, w as i32, h as i32);
             let old = SelectObject(hdc_mem, hbm as *mut _);
-            BitBlt(hdc_mem, 0, 0, w as i32, h as i32, hdc_win, 0, 0, SRCCOPY);
+            // The window DC starts at the raw rect, which is wider than the
+            // visible bounds; shift the source so the copy starts exactly at
+            // the visible window's top-left corner.
+            let ox = visible.left - rect.left;
+            let oy = visible.top - rect.top;
+            BitBlt(hdc_mem, 0, 0, w as i32, h as i32, hdc_win, ox, oy, SRCCOPY);
 
             let mut bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
