@@ -7,11 +7,16 @@
 //! - [`theme`] — the design tokens for the two looks (Twilight / Daybreak).
 //! - [`widgets`] — reusable, presentation-only building blocks.
 //! - [`components`] — the screen sections, composed from tokens and widgets.
+//! - [`background`] — the daily update that keeps running while the window is
+//!   hidden in the system tray.
+//! - `tray` — the system-tray icon and the single-instance lock.
 //! - This crate root — the app state, the data fetching, and the Windows
 //!   integration (wallpaper, autostart, window chrome).
 
+mod background;
 pub mod components;
 pub mod theme;
+mod tray;
 pub mod widgets;
 
 #[cfg(test)]
@@ -114,8 +119,14 @@ pub(crate) enum FetchMsg {
     Decoded(u64, DecodedImage),
     /// A recent-picture thumbnail has arrived (index into the entry list).
     Thumb(usize, DecodedThumb),
-    DailyRefresh(String),
-    CheckFeed,
+    /// The background updater found, downloaded and (optionally) applied a
+    /// newer picture while the window may have been hidden in the tray.
+    Refreshed {
+        entries: Vec<ImageEntry>,
+        url: String,
+        picture: DecodedImage,
+        wallpaper_set: bool,
+    },
     Status(String),
     Failed(String),
 }
@@ -183,6 +194,9 @@ pub struct WallpaperApp {
     frame_count: u32,
     load_seq: u64,
     screenshot_path: Option<PathBuf>,
+    /// Started with `--background`: the window is hidden to the tray as soon
+    /// as eframe has shown it after its first frame (it cannot start hidden).
+    start_hidden: bool,
     rx: Option<Receiver<FetchMsg>>,
     pub(crate) tx: Sender<FetchMsg>,
     pub(crate) data_dir: PathBuf,
@@ -192,13 +206,15 @@ pub struct WallpaperApp {
 }
 
 impl WallpaperApp {
-    fn new(ctx: egui::Context, screenshot_path: Option<PathBuf>) -> Self {
+    fn new(ctx: egui::Context, screenshot_path: Option<PathBuf>, start_hidden: bool) -> Self {
         let data_dir = data_dir();
         let _ = std::fs::create_dir_all(&data_dir);
         let settings = load_settings(&data_dir);
         let (tx, rx) = mpsc::channel();
         spawn_fetch(tx.clone());
-        spawn_daily_watcher(tx.clone());
+        if screenshot_path.is_none() {
+            background::spawn(ctx.clone(), tx.clone(), data_dir.clone());
+        }
         // The header shows the app's own logo mark.
         let logo = logo_pixels(96).map(|(w, h, rgba)| {
             ctx.load_texture(
@@ -223,6 +239,7 @@ impl WallpaperApp {
             frame_count: 0,
             load_seq: 0,
             screenshot_path,
+            start_hidden,
             rx: Some(rx),
             tx,
             data_dir,
@@ -253,6 +270,8 @@ impl WallpaperApp {
                         if let Some(entry) =
                             choose_entry(&self.entries, &builtin, &today).cloned()
                         {
+                            // The background updater must not fetch it again.
+                            background::remember_pick(&entry.url);
                             self.load_entry(entry);
                         }
                         self.spawn_thumbnails();
@@ -287,30 +306,26 @@ impl WallpaperApp {
                         );
                     }
                 }
-                FetchMsg::DailyRefresh(_date) => {
-                    // The day changed while the app was open: ask Bing's
-                    // servers for a new picture, like the daily check does.
-                    if self.settings.auto_daily_update {
-                        self.status =
-                            "A new day — fetching today's picture from Bing's servers…".into();
-                        spawn_fetch(self.tx.clone());
+                FetchMsg::Refreshed {
+                    entries,
+                    url,
+                    picture,
+                    wallpaper_set,
+                } => {
+                    // The background updater brought a newer picture (maybe
+                    // while the window was hidden): show it and refresh the
+                    // recent strip. A load still in flight must not undo it.
+                    self.load_seq += 1;
+                    self.selected = entries.iter().position(|e| e.url == url).unwrap_or(0);
+                    self.entries = entries;
+                    self.thumbs.clear();
+                    self.show_decoded(ctx, &picture);
+                    self.spawn_thumbnails();
+                    self.status = if wallpaper_set {
+                        "A new picture is out — it is on your desktop.".into()
                     } else {
-                        self.status =
-                            "Automatic daily update is switched off in the settings.".into();
-                    }
-                }
-                FetchMsg::CheckFeed => {
-                    // Bing may publish today's picture later in the day:
-                    // re-check now and then until the newest picture is today's.
-                    let latest_is_today = self
-                        .entries
-                        .first()
-                        .map(|e| e.date == today_yyyymmdd())
-                        .unwrap_or(false);
-                    if !latest_is_today {
-                        self.status = "Checking Bing for today's picture…".into();
-                        spawn_fetch(self.tx.clone());
-                    }
+                        "A new picture is out — press “Set as wallpaper” to use it.".into()
+                    };
                 }
                 FetchMsg::Status(msg) => self.status = msg,
                 FetchMsg::Failed(msg) => self.state = LoadState::Failed(msg),
@@ -318,8 +333,8 @@ impl WallpaperApp {
         }
     }
 
-    /// Show a picture that was downloaded and decoded on a worker thread.
-    fn apply_decoded(&mut self, ctx: &egui::Context, img: DecodedImage) {
+    /// Put a decoded picture on screen (without touching the desktop).
+    fn show_decoded(&mut self, ctx: &egui::Context, img: &DecodedImage) {
         let color = egui::ColorImage::from_rgba_unmultiplied(
             [img.width as usize, img.height as usize],
             &img.rgba,
@@ -332,6 +347,11 @@ impl WallpaperApp {
         self.wallpaper_path = Some(img.saved_to.clone());
         self.source_size = Some(img.source_size);
         self.state = LoadState::Ready;
+    }
+
+    /// Show a picture that was downloaded and decoded on a worker thread.
+    fn apply_decoded(&mut self, ctx: &egui::Context, img: DecodedImage) {
+        self.show_decoded(ctx, &img);
         if self.settings.auto_set_wallpaper {
             self.set_wallpaper_async(img.saved_to);
         } else {
@@ -538,6 +558,28 @@ impl WallpaperApp {
 impl eframe::App for WallpaperApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame_count += 1;
+
+        // `--background`: eframe shows the window after the first frame, so
+        // send it to the tray right after that (it was opened off-screen, so
+        // nothing flashes on the desktop).
+        if self.start_hidden && self.frame_count >= 2 && tray::is_ready() {
+            self.start_hidden = false;
+            tray::hide_main_window();
+        }
+
+        // Closing the window hides the app to the system tray, so the daily
+        // wallpaper update keeps going; the tray menu's Exit really quits.
+        if closing_goes_to_tray(
+            &self.settings,
+            tray::is_ready(),
+            self.screenshot_path.is_some(),
+        ) && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            tray::hide_main_window();
+            tray::hint_once();
+        }
+
         self.poll_messages(ctx);
         self.ui(ctx);
 
@@ -591,30 +633,6 @@ pub(crate) fn spawn_fetch(tx: Sender<FetchMsg>) {
             Err(_) => {
                 // Offline: show the app's own picture instead.
                 let _ = tx.send(FetchMsg::List(builtin_entries()));
-            }
-        }
-    });
-}
-
-/// Watch the clock in the background: when the day changes, ask for a fresh
-/// picture — the same daily behaviour the installed app has with its
-/// BingWallpaper_DailyCheck task.
-fn spawn_daily_watcher(tx: Sender<FetchMsg>) {
-    std::thread::spawn(move || {
-        let mut last = today_yyyymmdd();
-        let mut ticks = 0u32;
-        loop {
-            std::thread::sleep(Duration::from_secs(60));
-            ticks += 1;
-            let now = today_yyyymmdd();
-            if now != last {
-                last = now.clone();
-                let _ = tx.send(FetchMsg::DailyRefresh(now));
-                ticks = 0;
-            } else if ticks >= 15 {
-                // Every 15 minutes, nudge the app to look for a newer picture.
-                ticks = 0;
-                let _ = tx.send(FetchMsg::CheckFeed);
             }
         }
     });
@@ -1067,7 +1085,7 @@ pub(crate) fn apply_autostart(enabled: bool) {
             if opened == 0 && !hkey.is_null() {
                 if enabled {
                     if let Ok(exe) = std::env::current_exe() {
-                        let data = format!("\"{}\"", exe.display())
+                        let data = autostart_command(&exe)
                             .encode_utf16()
                             .chain(std::iter::once(0))
                             .collect::<Vec<u16>>();
@@ -1222,29 +1240,68 @@ pub(crate) fn open_url(url: &str) {
     }
 }
 
-/// Find the app's own window by its title (used for the screenshot option
-/// and for theming the title bar).
-fn find_own_window() -> Option<isize> {
+/// Find the app's own window: the top-level window of this process with the
+/// app's title (hidden windows included, so it also works while the app sits
+/// in the tray). Used for the screenshot option, theming the title bar, and
+/// showing/hiding the window. Matching on the process means a folder or page
+/// that happens to be called "VistaShift" is never picked up by mistake.
+pub(crate) fn find_own_window() -> Option<isize> {
     #[cfg(windows)]
     {
-        use winapi::um::winuser::FindWindowW;
-        let title: Vec<u16> = APP_TITLE
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-            if hwnd.is_null() {
-                None
-            } else {
-                Some(hwnd as isize)
-            }
+        use winapi::shared::minwindef::{BOOL, LPARAM};
+        use winapi::shared::windef::HWND;
+        use winapi::um::winuser::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId};
+
+        struct Search {
+            pid: u32,
+            found: Option<isize>,
         }
+
+        unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let search = unsafe { &mut *(lparam as *mut Search) };
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            if pid != search.pid {
+                return 1;
+            }
+            let mut title = [0u16; 128];
+            let len = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
+            if len > 0 && String::from_utf16_lossy(&title[..len as usize]) == APP_TITLE {
+                search.found = Some(hwnd as isize);
+                return 0; // stop looking
+            }
+            1
+        }
+
+        let mut search = Search {
+            pid: std::process::id(),
+            found: None,
+        };
+        unsafe { EnumWindows(Some(visit), &mut search as *mut Search as LPARAM) };
+        search.found
     }
     #[cfg(not(windows))]
     {
         None
     }
+}
+
+/// Whether closing the window should hide the app to the tray instead of
+/// quitting: only while the tray icon is up and the daily update — the reason
+/// to keep running — is switched on. Never during the `--screenshot` run.
+pub(crate) fn closing_goes_to_tray(settings: &Settings, tray_ready: bool, screenshot: bool) -> bool {
+    tray_ready && !screenshot && settings.auto_daily_update
+}
+
+/// `--background`: start quietly in the tray, without showing the window
+/// (what the Windows start-up entry uses).
+pub(crate) fn parse_background_arg(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--background")
+}
+
+/// The command Windows runs at log-in: the exe, started hidden in the tray.
+pub(crate) fn autostart_command(exe: &Path) -> String {
+    format!("\"{}\" --background", exe.display())
 }
 
 /// Copy the window's pixels into a PNG file.
@@ -1399,7 +1456,7 @@ fn parse_screenshot_arg(args: &[String]) -> Option<PathBuf> {
 /// The VistaShift mark — the stacked wallpaper cards with the refresh arrow —
 /// for the window and taskbar. The icon-only logo is embedded at compile time
 /// and resized once at startup, so the exe needs no image files beside it.
-fn logo_pixels(side: u32) -> Option<(u32, u32, Vec<u8>)> {
+pub(crate) fn logo_pixels(side: u32) -> Option<(u32, u32, Vec<u8>)> {
     const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
     let img = image::load_from_memory(LOGO_PNG).ok()?;
     let resized = img.resize_exact(side, side, image::imageops::FilterType::Lanczos3);
@@ -1439,11 +1496,35 @@ pub fn parse_window_size(raw: &str) -> Option<(u32, u32)> {
 pub fn run() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let screenshot_path = parse_screenshot_arg(&args);
+    let background = parse_background_arg(&args) && screenshot_path.is_none();
+
+    if screenshot_path.is_none() {
+        // Only one copy runs. Starting the app again while it sits in the
+        // tray just brings the running copy's window back.
+        if !tray::claim_single_instance() {
+            tray::ask_running_instance_to_show();
+            return Ok(());
+        }
+        tray::start();
+        // Keep the Windows start-up entry pointing at this exe (and starting
+        // it quietly in the tray), if the person asked for it.
+        std::thread::spawn(|| {
+            if load_settings(&data_dir()).start_with_windows {
+                apply_autostart(true);
+            }
+        });
+    }
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1000.0, 640.0])
         .with_min_inner_size([760.0, 480.0])
         .with_icon(app_icon());
+    if background {
+        // Opened far off-screen: eframe shows its window after the first
+        // frame no matter what, and this keeps that moment invisible. The
+        // tray moves it back to the middle of the screen when it is opened.
+        viewport = viewport.with_position([-30000.0, -30000.0]);
+    }
 
     // An optional window-size override, handy for checking the layout at
     // different sizes:  VISTASHIFT_WINDOW=1280x800
@@ -1475,6 +1556,7 @@ pub fn run() -> eframe::Result<()> {
             Ok(Box::new(WallpaperApp::new(
                 cc.egui_ctx.clone(),
                 screenshot_path.clone(),
+                background,
             )))
         }),
     )

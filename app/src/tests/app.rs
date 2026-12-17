@@ -500,6 +500,77 @@ fn window_size_override_is_understood() {
     assert_eq!(parse_window_size("100x100"), None);
 }
 
+// ---- 10b. tray and background ---------------------------------------------------
+
+#[test]
+fn closing_hides_to_the_tray_only_when_it_makes_sense() {
+    let mut s = Settings::default();
+    assert!(s.auto_daily_update);
+    // Tray up + daily update on: closing hides the window.
+    assert!(closing_goes_to_tray(&s, true, false));
+    // No tray icon: closing must really quit, or the app would be unreachable.
+    assert!(!closing_goes_to_tray(&s, false, false));
+    // The screenshot run must be able to close itself.
+    assert!(!closing_goes_to_tray(&s, true, true));
+    // Daily update off: nothing to keep running for, so closing quits.
+    s.auto_daily_update = false;
+    assert!(!closing_goes_to_tray(&s, true, false));
+}
+
+#[test]
+fn background_flag_is_recognised() {
+    let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert!(parse_background_arg(&args(&["vista-shift.exe", "--background"])));
+    assert!(!parse_background_arg(&args(&["vista-shift.exe"])));
+    assert!(!parse_background_arg(&args(&["vista-shift.exe", "--screenshot", "a.png"])));
+}
+
+#[test]
+fn autostart_starts_the_app_quietly_in_the_tray() {
+    let cmd = autostart_command(std::path::Path::new(r"C:\Apps\VistaShift\VistaShift.exe"));
+    assert_eq!(cmd, r#""C:\Apps\VistaShift\VistaShift.exe" --background"#);
+}
+
+#[test]
+fn an_unseen_picture_is_new_but_the_offline_one_never_is() {
+    let mut e = entry("Fresh", "20261217", None);
+    e.url = "https://www.bing.com/th?id=OHR.Fresh_UHD.jpg".into();
+    assert!(background::pick_is_new("", &e));
+    assert!(background::pick_is_new("https://other", &e));
+    assert!(!background::pick_is_new(&e.url, &e), "already shown");
+    // The app's own picture has no link: there is nothing to download.
+    let offline = entry("Mountain", "20261217", Some(Scene::Mountain));
+    assert!(!background::pick_is_new("", &offline));
+}
+
+#[test]
+fn background_checks_happen_at_start_new_day_and_every_15_minutes() {
+    // First look at the feed.
+    assert!(background::check_is_due(None, "", "20261217"));
+    // Same day, only a few minutes later: wait.
+    assert!(!background::check_is_due(Some(3), "20261217", "20261217"));
+    assert!(!background::check_is_due(Some(14), "20261217", "20261217"));
+    // Quarter of an hour later: look again (Bing may have published).
+    assert!(background::check_is_due(Some(15), "20261217", "20261217"));
+    // The calendar day changed (e.g. the laptop woke up the next morning).
+    assert!(background::check_is_due(Some(1), "20261216", "20261217"));
+}
+
+#[test]
+fn remembering_a_pick_is_what_stops_a_second_download() {
+    let mut e = entry("Fresh", "20261217", None);
+    e.url = "https://www.bing.com/th?id=OHR.Remembered_UHD.jpg".into();
+    background::remember_pick(&e.url);
+    // The window loaded it at start-up, so the updater sees nothing new.
+    assert!(!background::pick_is_new(&background::seen_pick(), &e));
+}
+
+#[test]
+fn the_apps_own_window_is_not_found_when_none_is_open() {
+    // The test process has no window titled "VistaShift".
+    assert_eq!(find_own_window(), None);
+}
+
 // ---- 11. autostart -----------------------------------------------------------
 
 #[test]

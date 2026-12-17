@@ -542,7 +542,9 @@ pub fn sidebar_controls(ui: &mut Ui, theme: &Theme, app: &mut WallpaperApp) {
         "Checks Bing's feed once a day for a new picture",
     );
     if app.settings.auto_daily_update {
-        ui.weak("A fresh picture from Bing's servers each day.");
+        ui.weak(
+            "A fresh picture each day. Closing the window keeps VistaShift running in the system tray — right-click its icon to exit.",
+        );
     }
     ui.add_space(6.0);
     if app.settings.open_in_browser {

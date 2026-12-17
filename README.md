@@ -15,6 +15,8 @@ VistaShift is a small, open source daily wallpaper changer for Windows that keep
 
 - **Today — from Bing.** Fetches Bing's Picture of the Day and sets it as your wallpaper automatically. If Bing hasn't published today's picture yet, it shows the newest one available and switches over by itself once today's appears.
 - **Two looks, one identity.** Twilight (dark) and Daybreak (light), switched from the header. The title bar paints itself in the app's colours, so the chrome blends into the design without touching your Windows theme.
+- **Lives in the system tray.** Close the window and VistaShift keeps running quietly in the tray, so your wallpaper still changes every day without a restart. Right-click the tray icon to open the window or exit; start it again and it simply brings the running copy back. With *Start with Windows* on, it launches hidden in the tray at log-in.
+- **Original 4K quality.** Pictures are downloaded as Bing's original 3840×2160 file, not the soft 1080p version.
 - **Recent pictures, with real thumbnails.** A scrollable strip of the week's wallpapers — wheel, drag or arrow buttons — each card showing the actual picture, and fully keyboard accessible.
 - **Never offline-broken.** If the network fails, a generated wallpaper keeps things looking intentional.
 - **Your settings, remembered.** Show info in the app, open the picture in a browser, auto-set the wallpaper, auto-update daily, and start with Windows — all saved between runs.
@@ -42,12 +44,13 @@ The launchable app lands in `app/target/release/vista-shift.exe` with the VistaS
 
 | Option | What it does |
 | --- | --- |
+| `--background` | Starts hidden in the system tray, without showing the window (what the *Start with Windows* entry uses). |
 | `--screenshot <path>` | Opens unfocused at the bottom of the window stack and saves a PNG of the window to `<path>` — handy for docs and testing. |
 
 ## Where things live
 
 - Settings: `%APPDATA%\VistaShift\settings.json`
-- Downloaded wallpapers: `%APPDATA%\VistaShift\` (one JPEG per picture date)
+- Downloaded wallpapers: `%APPDATA%\VistaShift\` (the 14 newest pictures are kept)
 
 ## Development
 
