@@ -520,6 +520,34 @@ fn transparent_pixels_carry_no_colour_into_the_edges() {
     }
 }
 
+#[test]
+fn the_icon_mask_hides_transparent_pixels_and_shows_the_mark() {
+    // 20 px wide -> rows are padded to 32 bits (4 bytes). Left 10 px solid,
+    // right 10 px transparent.
+    let (w, h) = (20u32, 2u32);
+    let mut rgba = Vec::new();
+    for _y in 0..h {
+        for x in 0..w {
+            rgba.extend_from_slice(if x < 10 { &[200, 100, 50, 255] } else { &[0, 0, 0, 0] });
+        }
+    }
+    let mask = tray::and_mask(&rgba, w, h);
+    assert_eq!(mask.len(), 4 * 2, "16-bit aligned rows");
+    // Row 0: pixels 0-9 solid (bits 0), 10-19 transparent (bits 1).
+    assert_eq!(mask[0], 0b0000_0000);
+    assert_eq!(mask[1], 0b0011_1111); // pixels 8,9 solid; 10..15 hidden
+    assert_eq!(mask[2], 0b1111_0000); // pixels 16..19 hidden, padding clear
+    assert_eq!(&mask[4..8], &mask[0..4], "every row is masked the same");
+}
+
+#[test]
+fn the_real_logo_has_a_mask_that_hides_the_corners() {
+    let (w, h, rgba) = logo_pixels(32).unwrap();
+    let mask = tray::and_mask(&rgba, w, h);
+    assert_eq!(mask[0] & 0x80, 0x80, "top-left corner is hidden");
+    assert!(mask.iter().any(|&b| b != 0xFF), "the mark itself stays visible");
+}
+
 // ---- 10. the window-size override ---------------------------------------------
 
 #[test]

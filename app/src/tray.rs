@@ -16,6 +16,22 @@ static READY: AtomicBool = AtomicBool::new(false);
 /// The "still running in the tray" balloon is shown once per run.
 static HINTED: AtomicBool = AtomicBool::new(false);
 
+/// The 1-bit AND mask of an icon: a set bit hides the pixel (it is
+/// transparent), a clear bit shows it. Rows are padded to 16 bits, as
+/// Windows expects for a monochrome bitmap.
+pub(crate) fn and_mask(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let stride = (width as usize).div_ceil(16) * 2;
+    let mut bits = vec![0u8; stride * height as usize];
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            if rgba[(y * width as usize + x) * 4 + 3] < 128 {
+                bits[y * stride + x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+    }
+    bits
+}
+
 /// Whether the tray icon is up (closing the window may then hide it).
 pub(crate) fn is_ready() -> bool {
     READY.load(Ordering::SeqCst)
@@ -65,15 +81,15 @@ pub(crate) fn ask_running_instance_to_show() {
 
 #[cfg(windows)]
 mod imp {
-    use super::{READY, Ordering};
+    use super::{READY, Ordering, and_mask};
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicIsize, AtomicU32};
     use winapi::shared::minwindef::{HINSTANCE, LPARAM, LRESULT, UINT, WPARAM};
     use winapi::shared::windef::{HICON, HWND, POINT};
     use winapi::um::shellapi::{
-        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-        NOTIFYICONDATAW, Shell_NotifyIconW,
+        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_LARGE_ICON, NIIF_USER, NIM_ADD,
+        NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use winapi::um::wingdi::{CreateBitmap, DeleteObject};
     use winapi::um::winuser::*;
@@ -95,6 +111,7 @@ mod imp {
 
     static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
     static ICON: AtomicIsize = AtomicIsize::new(0);
+    static BALLOON_ICON: AtomicIsize = AtomicIsize::new(0);
     static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
     static SHOW_MESSAGE: AtomicU32 = AtomicU32::new(0);
 
@@ -122,17 +139,25 @@ mod imp {
         unsafe { RegisterWindowMessageW(wide("VistaShift.ShowWindow").as_ptr()) }
     }
 
-    /// The app's logo as a tray icon at the size the taskbar asks for.
-    fn make_icon() -> HICON {
+    /// The app's logo as an icon of `side` x `side` pixels.
+    ///
+    /// The logo has a transparent background, so the icon needs a real AND
+    /// mask as well as its alpha channel: the tray draws with the alpha, but
+    /// notification balloons go through the mask, and an empty mask shows
+    /// every transparent pixel as a black box.
+    fn make_icon(side: u32) -> HICON {
         unsafe {
-            let side = (GetSystemMetrics(SM_CXSMICON).max(16)) as u32;
             let Some((w, h, rgba)) = crate::logo_pixels(side) else {
                 return null_mut();
             };
-            // RGBA -> BGRA, which is what Windows icons use.
+            // RGBA -> BGRA (what Windows icons use), with fully transparent
+            // pixels zeroed so the mask can hide them without a colour left over.
             let mut bgra = rgba.clone();
             for px in bgra.chunks_exact_mut(4) {
                 px.swap(0, 2);
+                if px[3] < 128 {
+                    px.copy_from_slice(&[0, 0, 0, 0]);
+                }
             }
             let color = CreateBitmap(
                 w as i32,
@@ -141,7 +166,14 @@ mod imp {
                 32,
                 bgra.as_ptr() as *const winapi::ctypes::c_void,
             );
-            let mask = CreateBitmap(w as i32, h as i32, 1, 1, null());
+            let mask_bits = and_mask(&rgba, w, h);
+            let mask = CreateBitmap(
+                w as i32,
+                h as i32,
+                1,
+                1,
+                mask_bits.as_ptr() as *const winapi::ctypes::c_void,
+            );
             let mut info = ICONINFO {
                 fIcon: 1,
                 xHotspot: 0,
@@ -165,7 +197,72 @@ mod imp {
         unsafe { Shell_NotifyIconW(NIM_ADD, &mut data) != 0 }
     }
 
+    /// The identity Windows files this app's notifications under.
+    const APP_ID: &str = "Voxemo.VistaShift";
+
+    fn set_registry_string(sub_key: &str, name: &str, value: &str) {
+        use winapi::um::winnt::{KEY_WRITE, REG_SZ};
+        use winapi::um::winreg::{HKEY_CURRENT_USER, RegCloseKey, RegCreateKeyExW, RegSetValueExW};
+        unsafe {
+            let key = wide(sub_key);
+            let mut hkey = null_mut();
+            let opened = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                0,
+                null_mut(),
+                0,
+                KEY_WRITE,
+                null_mut(),
+                &mut hkey,
+                null_mut(),
+            );
+            if opened == 0 && !hkey.is_null() {
+                let (name, data) = (wide(name), wide(value));
+                RegSetValueExW(
+                    hkey,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    data.as_ptr() as *const winapi::shared::minwindef::BYTE,
+                    (data.len() * 2) as u32,
+                );
+                RegCloseKey(hkey);
+            }
+        }
+    }
+
+    /// Give the app its own notification identity: a name and the logo.
+    ///
+    /// Without it Windows labels the "still running" balloon with the bare exe
+    /// name and keeps whatever icon it first saw for that file, even after the
+    /// icon changes. Registering an identity (and using it for this process)
+    /// makes the balloon say "VistaShift" with the current logo.
+    fn register_identity() {
+        let Some((w, h, rgba)) = crate::logo_pixels(128) else {
+            return;
+        };
+        let dir = crate::data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let png = dir.join("icon.png");
+        if image::save_buffer(&png, &rgba, w, h, image::ExtendedColorType::Rgba8).is_err() {
+            return;
+        }
+        let key = format!("Software\\Classes\\AppUserModelId\\{APP_ID}");
+        set_registry_string(&key, "DisplayName", crate::APP_TITLE);
+        set_registry_string(&key, "IconUri", &png.to_string_lossy());
+        // Fully transparent plate behind the logo.
+        set_registry_string(&key, "IconBackgroundColor", "00000000");
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+        }
+        unsafe { SetCurrentProcessExplicitAppUserModelID(wide(APP_ID).as_ptr()) };
+    }
+
     pub(super) fn start() {
+        register_identity();
         std::thread::spawn(|| unsafe {
             let class = wide(CLASS_NAME);
             let hinst = GetModuleHandleW(null());
@@ -210,7 +307,14 @@ mod imp {
                 Ordering::SeqCst,
             );
             SHOW_MESSAGE.store(show_message_id(), Ordering::SeqCst);
-            ICON.store(make_icon() as isize, Ordering::SeqCst);
+            ICON.store(
+                make_icon(GetSystemMetrics(SM_CXSMICON).max(16) as u32) as isize,
+                Ordering::SeqCst,
+            );
+            BALLOON_ICON.store(
+                make_icon(GetSystemMetrics(SM_CXICON).max(32) as u32) as isize,
+                Ordering::SeqCst,
+            );
             if add_icon(hwnd) {
                 READY.store(true, Ordering::SeqCst);
             }
@@ -335,7 +439,14 @@ mod imp {
         data.uFlags = NIF_INFO;
         data.szInfoTitle = fill::<64>(title);
         data.szInfo = fill::<256>(text);
-        data.dwInfoFlags = NIIF_INFO;
+        // Show the VistaShift logo in the balloon, not the generic "i" icon.
+        let icon = BALLOON_ICON.load(Ordering::SeqCst) as HICON;
+        if icon.is_null() {
+            data.dwInfoFlags = NIIF_INFO;
+        } else {
+            data.hBalloonIcon = icon;
+            data.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
+        }
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &mut data) };
     }
 
