@@ -24,8 +24,54 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 pub const APP_TITLE: &str = "VistaShift";
-const ARCHIVE_URL: &str =
-    "https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=8&mkt=en-US";
+const ARCHIVE_BASE: &str = "https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=8&mkt=";
+const DEFAULT_MARKET: &str = "en-US";
+
+/// Bing's English-language markets. Each market switches to the new daily
+/// picture at its own time, so asking for the person's own region (instead of
+/// always en-US) shows today's picture hours earlier — in India, en-US is
+/// still a day behind for much of the morning. Other languages are not used,
+/// so picture titles stay in English like the rest of the app.
+const ENGLISH_MARKETS: [&str; 11] = [
+    "en-AU", "en-CA", "en-GB", "en-ID", "en-IN", "en-MY", "en-NZ", "en-PH", "en-SG", "en-US",
+    "en-ZA",
+];
+
+/// The Bing market that matches a Windows locale name such as `en-IN`,
+/// `hi-IN` or `sr-Latn-RS`: the English market of the same region, else en-US.
+pub fn market_for_locale(locale: &str) -> &'static str {
+    let region = locale.rsplit(['-', '_']).next().unwrap_or("").to_ascii_uppercase();
+    ENGLISH_MARKETS
+        .iter()
+        .copied()
+        .find(|m| m.ends_with(&format!("-{region}")))
+        .unwrap_or(DEFAULT_MARKET)
+}
+
+pub(crate) fn archive_url(market: &str) -> String {
+    format!("{ARCHIVE_BASE}{market}")
+}
+
+/// The person's Windows locale name (e.g. `en-IN`), if it can be read.
+fn system_locale() -> Option<String> {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetUserDefaultLocaleName(name: *mut u16, len: i32) -> i32;
+        }
+        let mut buf = [0u16; 85]; // LOCALE_NAME_MAX_LENGTH
+        let n = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+        if n > 1 {
+            return Some(String::from_utf16_lossy(&buf[..(n as usize - 1)]));
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
 
 /// A picture the app draws itself — the offline stand-in for Bing's picture.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -575,7 +621,21 @@ fn spawn_daily_watcher(tx: Sender<FetchMsg>) {
 }
 
 fn fetch_archive() -> Result<Vec<ImageEntry>, String> {
-    let resp = ureq::get(ARCHIVE_URL)
+    let market = system_locale()
+        .map(|l| market_for_locale(&l))
+        .unwrap_or(DEFAULT_MARKET);
+    // The person's own market first; en-US as the safety net.
+    fetch_archive_for(market).or_else(|e| {
+        if market == DEFAULT_MARKET {
+            Err(e)
+        } else {
+            fetch_archive_for(DEFAULT_MARKET)
+        }
+    })
+}
+
+fn fetch_archive_for(market: &str) -> Result<Vec<ImageEntry>, String> {
+    let resp = ureq::get(&archive_url(market))
         .set("User-Agent", "VistaShift/1.0")
         .timeout(Duration::from_secs(10))
         .call()
@@ -686,6 +746,41 @@ pub(crate) fn thumbnail_url(url: &str) -> String {
     format!("{url}{sep}rs=480x270")
 }
 
+/// How many downloaded wallpapers are kept on disk (UHD files are ~3.6 MB).
+const KEEP_WALLPAPERS: usize = 14;
+
+/// A small, stable fingerprint of a file's bytes (FNV-1a, folded to 32 bits).
+pub(crate) fn fingerprint(bytes: &[u8]) -> u32 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (hash ^ (hash >> 32)) as u32
+}
+
+/// Delete the oldest saved wallpapers beyond `keep`, never the `current` one
+/// (the file Windows is showing).
+pub(crate) fn prune_old_wallpapers(dir: &Path, current: &Path, keep: usize) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = read
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            name.starts_with("wallpaper_") && name.ends_with(".jpg")
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0)); // newest first
+    for (_, path) in files.into_iter().skip(keep) {
+        if path != current {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// The widest picture shown on screen. The wallpaper file keeps every pixel
 /// Bing sent; only the in-app preview is shrunk (with a high-quality filter),
 /// which keeps it crisp and avoids holding a 33 MB 4K texture on the GPU.
@@ -714,9 +809,13 @@ fn decode_picture(bytes: &[u8], date: &str, data_dir: &Path) -> Result<DecodedIm
     } else {
         today_yyyymmdd()
     };
-    let saved_to = data_dir.join(format!("wallpaper_{stamp}.jpg"));
+    // The name carries a fingerprint of the pixels: Windows keeps showing its
+    // cached copy when a wallpaper path is re-applied, so a different picture
+    // (or a better-quality download) must never reuse an earlier file name.
+    let saved_to = data_dir.join(format!("wallpaper_{stamp}_{:08x}.jpg", fingerprint(bytes)));
     let _ = std::fs::create_dir_all(data_dir);
     let _ = std::fs::write(&saved_to, bytes);
+    prune_old_wallpapers(data_dir, &saved_to, KEEP_WALLPAPERS);
     Ok(DecodedImage {
         width: rgba.width(),
         height: rgba.height(),
@@ -794,7 +893,7 @@ fn latest_status(entry: &ImageEntry, today: &str) -> String {
         )
     } else if entry.date.as_str() < today {
         format!(
-            "Bing hasn't published today's picture yet — showing the newest one ({}) for now. The app switches over by itself as soon as today's appears.",
+            "Bing hasn't published today's picture for your region yet — showing the newest one ({}) for now. The app switches over by itself as soon as today's appears.",
             pretty_date(&entry.date)
         )
     } else {

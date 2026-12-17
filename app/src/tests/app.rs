@@ -123,6 +123,34 @@ fn uhd_url_leaves_links_it_does_not_understand_alone() {
     assert_eq!(uhd_url("https://www.bing.com/th?id=OHR.A_UHD.jpg"), None);
 }
 
+#[test]
+fn market_follows_the_windows_region() {
+    assert_eq!(market_for_locale("en-IN"), "en-IN");
+    assert_eq!(market_for_locale("en-GB"), "en-GB");
+    assert_eq!(market_for_locale("en-US"), "en-US");
+    // Other languages use the English market of their region.
+    assert_eq!(market_for_locale("hi-IN"), "en-IN");
+    assert_eq!(market_for_locale("fr-CA"), "en-CA");
+    assert_eq!(market_for_locale("sr-Latn-ZA"), "en-ZA");
+    // Case and separators do not matter.
+    assert_eq!(market_for_locale("en_in"), "en-IN");
+}
+
+#[test]
+fn market_falls_back_to_en_us() {
+    assert_eq!(market_for_locale(""), "en-US");
+    assert_eq!(market_for_locale("de-DE"), "en-US");
+    assert_eq!(market_for_locale("nonsense"), "en-US");
+}
+
+#[test]
+fn archive_url_asks_for_the_given_market() {
+    let url = archive_url("en-IN");
+    assert!(url.starts_with("https://www.bing.com/HPImageArchive.aspx?"));
+    assert!(url.ends_with("&mkt=en-IN"));
+    assert!(url.contains("n=8"));
+}
+
 // ---- 3. the picture choice ------------------------------------------------
 
 #[test]
@@ -317,11 +345,54 @@ fn decode_picture_saves_under_the_pictures_date() {
     let dir = temp_dir("decode-dated");
     let bytes = scene_bytes(Scene::Mountain);
     let decoded = decode_picture(&bytes, "20261216", &dir).unwrap();
-    assert_eq!(
-        decoded.saved_to.file_name().unwrap(),
-        "wallpaper_20261216.jpg"
-    );
+    let name = decoded.saved_to.file_name().unwrap().to_string_lossy().to_string();
+    assert!(name.starts_with("wallpaper_20261216_") && name.ends_with(".jpg"), "{name}");
     assert!(decoded.saved_to.exists());
+}
+
+#[test]
+fn a_different_picture_never_reuses_a_file_name() {
+    // Windows caches a wallpaper by path, so two pictures for the same day
+    // (e.g. from two Bing markets) must land in two different files.
+    let dir = temp_dir("decode-unique-names");
+    let a = decode_picture(&jpeg_bytes(640, 360), "20261216", &dir).unwrap();
+    let b = decode_picture(&jpeg_bytes(641, 360), "20261216", &dir).unwrap();
+    assert_ne!(a.saved_to, b.saved_to);
+    // The same picture keeps the same name.
+    let again = decode_picture(&jpeg_bytes(640, 360), "20261216", &dir).unwrap();
+    assert_eq!(a.saved_to, again.saved_to);
+}
+
+#[test]
+fn fingerprint_is_stable_and_sensitive() {
+    assert_eq!(fingerprint(b"abc"), fingerprint(b"abc"));
+    assert_ne!(fingerprint(b"abc"), fingerprint(b"abd"));
+}
+
+#[test]
+fn old_wallpapers_are_pruned_but_the_current_one_stays() {
+    let dir = temp_dir("prune");
+    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+        let _ = std::fs::remove_file(entry.path());
+    }
+    let mut paths = Vec::new();
+    for i in 0..6 {
+        let p = dir.join(format!("wallpaper_2026121{i}_{i:08x}.jpg"));
+        std::fs::write(&p, b"x").unwrap();
+        // Spread the modified times so the order is well defined.
+        let t = std::time::SystemTime::now() - std::time::Duration::from_secs(600 - i * 60);
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
+        paths.push(p);
+    }
+    let other = dir.join("settings.json");
+    std::fs::write(&other, b"{}").unwrap();
+
+    // Keep the 3 newest; the oldest file is protected as the current one.
+    prune_old_wallpapers(&dir, &paths[0], 3);
+    assert!(paths[0].exists(), "the current wallpaper is never deleted");
+    assert!(!paths[1].exists() && !paths[2].exists());
+    assert!(paths[3].exists() && paths[4].exists() && paths[5].exists());
+    assert!(other.exists(), "only wallpaper files are touched");
 }
 
 #[test]

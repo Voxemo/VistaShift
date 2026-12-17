@@ -465,7 +465,7 @@ pub fn sidebar_controls(ui: &mut Ui, theme: &Theme, app: &mut WallpaperApp) {
         if !entry.date.is_empty() && entry.date != today {
             ui.add_space(4.0);
             ui.weak(if entry.date < today {
-                "Bing publishes the new picture later in the day — this is the newest one available right now, and the app switches over by itself once today's appears."
+                "This is the newest picture Bing has for your region right now — the app switches over by itself as soon as a newer one is published."
             } else {
                 "Bing's feed runs ahead of your calendar — this is the newest picture it has, and the app always shows the one for your own date."
             });
