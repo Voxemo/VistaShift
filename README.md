@@ -51,6 +51,7 @@ The launchable app lands in `app/target/release/vista-shift.exe` with the VistaS
 
 - Settings: `%APPDATA%\VistaShift\settings.json`
 - Downloaded wallpapers: `%APPDATA%\VistaShift\` (the 14 newest pictures are kept)
+- Windows registry (current user only): the *Start with Windows* entry under `...\CurrentVersion\Run`, and a small notification identity under `Software\Classes\AppUserModelId\Voxemo.VistaShift` (the name and logo shown on the tray notification, with `icon.png` beside the settings).
 
 ## Development
 
