@@ -1456,12 +1456,52 @@ fn parse_screenshot_arg(args: &[String]) -> Option<PathBuf> {
 /// The VistaShift mark — the stacked wallpaper cards with the refresh arrow —
 /// for the window and taskbar. The icon-only logo is embedded at compile time
 /// and resized once at startup, so the exe needs no image files beside it.
+///
+/// The logo has a transparent background (it is the shape of the mark, not a
+/// square tile), so it is resized in *premultiplied* colour: resizing plain
+/// RGBA would blend the colourless transparent pixels into the edges and
+/// leave a dark fringe around the mark.
 pub(crate) fn logo_pixels(side: u32) -> Option<(u32, u32, Vec<u8>)> {
     const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
-    let img = image::load_from_memory(LOGO_PNG).ok()?;
-    let resized = img.resize_exact(side, side, image::imageops::FilterType::Lanczos3);
-    let rgba = resized.to_rgba8();
-    Some((side, side, rgba.into_raw()))
+    let img = image::load_from_memory(LOGO_PNG).ok()?.to_rgba8();
+    Some((side, side, resize_premultiplied(&img, side)))
+}
+
+/// Resize an RGBA picture to `side` x `side` without bleeding colour out of
+/// transparent areas. Returns plain (non-premultiplied) RGBA bytes.
+pub(crate) fn resize_premultiplied(img: &image::RgbaImage, side: u32) -> Vec<u8> {
+    let (w, h) = img.dimensions();
+    let mut premultiplied: image::Rgba32FImage = image::ImageBuffer::new(w, h);
+    for (x, y, p) in img.enumerate_pixels() {
+        let a = p[3] as f32 / 255.0;
+        premultiplied.put_pixel(
+            x,
+            y,
+            image::Rgba([
+                p[0] as f32 / 255.0 * a,
+                p[1] as f32 / 255.0 * a,
+                p[2] as f32 / 255.0 * a,
+                a,
+            ]),
+        );
+    }
+    let small = image::imageops::resize(
+        &premultiplied,
+        side,
+        side,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let mut out = Vec::with_capacity((side * side * 4) as usize);
+    for p in small.pixels() {
+        let a = p[3].clamp(0.0, 1.0);
+        if a < 1.0 / 512.0 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            let un = |v: f32| ((v / a).clamp(0.0, 1.0) * 255.0).round() as u8;
+            out.extend_from_slice(&[un(p[0]), un(p[1]), un(p[2]), (a * 255.0).round() as u8]);
+        }
+    }
+    out
 }
 
 pub fn app_icon() -> std::sync::Arc<egui::IconData> {

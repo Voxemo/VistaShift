@@ -490,6 +490,36 @@ fn the_logo_helper_produces_square_rgba_pixels() {
     assert_eq!(rgba.len(), 48 * 48 * 4);
 }
 
+#[test]
+fn the_logo_is_the_shape_of_the_mark_not_a_square_tile() {
+    // A fully opaque square would have no transparent corners.
+    let (w, _, rgba) = logo_pixels(128).unwrap();
+    let alpha = |x: u32, y: u32| rgba[((y * w + x) * 4 + 3) as usize];
+    for (x, y) in [(0, 0), (127, 0), (0, 127), (127, 127), (3, 64), (124, 64)] {
+        assert_eq!(alpha(x, y), 0, "pixel ({x},{y}) should be transparent");
+    }
+    // ...while the mark itself is solid.
+    let solid = rgba.chunks_exact(4).filter(|p| p[3] == 255).count();
+    assert!(solid > 128 * 128 / 4, "the mark should fill a good part of the icon");
+}
+
+#[test]
+fn transparent_pixels_carry_no_colour_into_the_edges() {
+    // Half the picture solid orange, half fully transparent *black*: a naive
+    // resize would darken the seam; the premultiplied resize keeps it orange.
+    let img = image::RgbaImage::from_fn(64, 64, |x, _| {
+        if x < 32 {
+            image::Rgba([240, 130, 60, 255])
+        } else {
+            image::Rgba([0, 0, 0, 0])
+        }
+    });
+    let out = resize_premultiplied(&img, 16);
+    for px in out.chunks_exact(4).filter(|p| p[3] > 0) {
+        assert!(px[0] >= 235 && px[1] >= 125 && px[2] >= 55, "dark fringe: {px:?}");
+    }
+}
+
 // ---- 10. the window-size override ---------------------------------------------
 
 #[test]

@@ -27,13 +27,10 @@ pub fn is_wide_layout(width: f32) -> bool {
 
 pub fn header(ui: &mut Ui, theme: &Theme, app: &mut WallpaperApp) {
     ui.horizontal(|ui| {
-        // The logo mark, from the embedded PNG.
+        // The logo mark, from the embedded PNG. It has a transparent
+        // background, so it sits directly on the header in either theme.
         if let Some(logo) = &app.logo {
-            ui.add(
-                egui::Image::from_texture(logo)
-                    .max_size(Vec2::splat(30.0))
-                    .rounding(7.0),
-            );
+            ui.add(egui::Image::from_texture(logo).max_size(Vec2::splat(36.0)));
         } else {
             let (rect, _) = ui.allocate_at_least(Vec2::splat(30.0), Sense::hover());
             ui.painter()
