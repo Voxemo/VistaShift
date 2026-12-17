@@ -299,7 +299,7 @@ impl WallpaperApp {
             let bytes = match entry.scene {
                 Some(scene) => scene_bytes(scene),
                 None if entry.url.is_empty() => gradient_bytes(),
-                None => download_image(&entry.url).unwrap_or_else(|_| gradient_bytes()),
+                None => download_best_quality(&entry.url).unwrap_or_else(|_| gradient_bytes()),
             };
             match decode_picture(&bytes, &entry.date, &data_dir) {
                 Ok(decoded) => {
@@ -605,10 +605,40 @@ pub fn parse_archive(body: &str) -> Result<Vec<ImageEntry>, String> {
     Ok(entries)
 }
 
+/// Bing's feed links the 1920x1080 rendition (a ~300 KB re-compressed file),
+/// which looks soft when it is stretched over a 1440p / 4K / high-DPI screen.
+/// The same picture is also published in its original 3840x2160 quality under
+/// `…_UHD.jpg`. This turns a feed link like
+/// `…/th?id=OHR.Name_EN-US123_1920x1080.jpg&rf=…` into
+/// `…/th?id=OHR.Name_EN-US123_UHD.jpg`, or `None` if the link has no
+/// `_<width>x<height>.jpg` suffix to replace.
+pub(crate) fn uhd_url(url: &str) -> Option<String> {
+    let jpg_end = url.find(".jpg")?;
+    let head = &url[..jpg_end];
+    let (base, size) = head.rsplit_once('_')?;
+    let (w, h) = size.split_once('x')?;
+    let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !is_number(w) || !is_number(h) {
+        return None;
+    }
+    Some(format!("{base}_UHD.jpg"))
+}
+
+/// Download a picture in the best quality Bing offers: the original UHD file
+/// first, falling back to the standard link if UHD is not available.
+fn download_best_quality(url: &str) -> Result<Vec<u8>, String> {
+    if let Some(uhd) = uhd_url(url) {
+        if let Ok(bytes) = download_image(&uhd) {
+            return Ok(bytes);
+        }
+    }
+    download_image(url)
+}
+
 fn download_image(url: &str) -> Result<Vec<u8>, String> {
     let resp = ureq::get(url)
         .set("User-Agent", "VistaShift/1.0")
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(60))
         .call()
         .map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
@@ -630,9 +660,27 @@ pub(crate) fn thumbnail_url(url: &str) -> String {
     format!("{url}{sep}rs=480x270")
 }
 
+/// The widest picture shown on screen. The wallpaper file keeps every pixel
+/// Bing sent; only the in-app preview is shrunk (with a high-quality filter),
+/// which keeps it crisp and avoids holding a 33 MB 4K texture on the GPU.
+const PREVIEW_MAX_WIDTH: u32 = 2560;
+
 /// Decode and save a downloaded picture. Runs on a worker thread.
+///
+/// The original bytes are saved untouched, so the wallpaper is always the full
+/// quality download.
 fn decode_picture(bytes: &[u8], date: &str, data_dir: &Path) -> Result<DecodedImage, String> {
-    let dyn_img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let mut dyn_img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    if dyn_img.width() > PREVIEW_MAX_WIDTH {
+        let height = (dyn_img.height() as u64 * PREVIEW_MAX_WIDTH as u64
+            / dyn_img.width() as u64)
+            .max(1) as u32;
+        dyn_img = dyn_img.resize_exact(
+            PREVIEW_MAX_WIDTH,
+            height,
+            image::imageops::FilterType::Lanczos3,
+        );
+    }
     let rgba = dyn_img.to_rgba8();
     let stamp = if date.len() == 8 {
         date.to_string()

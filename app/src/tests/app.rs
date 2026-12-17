@@ -101,6 +101,28 @@ fn thumbnail_url_appends_the_bing_resize_parameter() {
     assert_eq!(thumbnail_url(""), "");
 }
 
+#[test]
+fn uhd_url_swaps_the_1080p_suffix_for_bings_original_quality() {
+    let feed = "https://www.bing.com/th?id=OHR.Pokljuka_EN-US7749486814_1920x1080.jpg&rf=LaDigue_1920x1080.jpg&pid=hp";
+    assert_eq!(
+        uhd_url(feed).as_deref(),
+        Some("https://www.bing.com/th?id=OHR.Pokljuka_EN-US7749486814_UHD.jpg")
+    );
+    // Other rendition sizes are upgraded too.
+    assert_eq!(
+        uhd_url("https://www.bing.com/th?id=OHR.A_EN-US1_1366x768.jpg&pid=hp").as_deref(),
+        Some("https://www.bing.com/th?id=OHR.A_EN-US1_UHD.jpg")
+    );
+}
+
+#[test]
+fn uhd_url_leaves_links_it_does_not_understand_alone() {
+    assert_eq!(uhd_url(""), None);
+    assert_eq!(uhd_url("https://www.bing.com/th?id=OHR.Pines"), None);
+    assert_eq!(uhd_url("https://www.bing.com/th?id=OHR.A_final.jpg"), None);
+    assert_eq!(uhd_url("https://www.bing.com/th?id=OHR.A_UHD.jpg"), None);
+}
+
 // ---- 3. the picture choice ------------------------------------------------
 
 #[test]
@@ -315,6 +337,47 @@ fn decode_picture_uses_todays_name_when_the_date_is_odd() {
         .to_string();
     assert!(name.starts_with("wallpaper_") && name.ends_with(".jpg"));
     assert!(name.contains(&today_yyyymmdd()));
+}
+
+/// A plain JPEG of the given size.
+fn jpeg_bytes(width: u32, height: u32) -> Vec<u8> {
+    let img = image::RgbImage::from_fn(width, height, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+    });
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+    out.into_inner()
+}
+
+#[test]
+fn decode_picture_saves_the_original_bytes_untouched() {
+    let dir = temp_dir("decode-original");
+    let bytes = jpeg_bytes(3000, 1688);
+    let decoded = decode_picture(&bytes, "20261216", &dir).unwrap();
+    assert_eq!(std::fs::read(&decoded.saved_to).unwrap(), bytes);
+}
+
+#[test]
+fn decode_picture_caps_only_the_preview_not_the_wallpaper() {
+    let dir = temp_dir("decode-preview");
+    let decoded = decode_picture(&jpeg_bytes(3000, 1688), "20261216", &dir).unwrap();
+    assert_eq!(decoded.width, PREVIEW_MAX_WIDTH);
+    // The aspect ratio is kept.
+    assert_eq!(decoded.height, 1688 * PREVIEW_MAX_WIDTH / 3000);
+    assert_eq!(
+        decoded.rgba.len(),
+        (decoded.width * decoded.height * 4) as usize
+    );
+    // The saved wallpaper is still full size.
+    let saved = image::open(&decoded.saved_to).unwrap();
+    assert_eq!((saved.width(), saved.height()), (3000, 1688));
+}
+
+#[test]
+fn decode_picture_does_not_shrink_a_small_picture() {
+    let dir = temp_dir("decode-small");
+    let decoded = decode_picture(&jpeg_bytes(1920, 1080), "20261216", &dir).unwrap();
+    assert_eq!((decoded.width, decoded.height), (1920, 1080));
 }
 
 // ---- 9. branding --------------------------------------------------------------
