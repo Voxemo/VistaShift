@@ -45,7 +45,7 @@ VistaShift is built to do one job and stay out of your way.
 
 ## Install
 
-1. Download **VistaShift-v1.0.0-windows-x64.zip** from the [latest release](https://github.com/Voxemo/VistaShift/releases/latest).
+1. Download the Windows `.zip` from the [latest release](https://github.com/Voxemo/VistaShift/releases/latest).
 2. Unzip it anywhere and run **VistaShift.exe**.
 3. That's it. Turn on *Start with Windows* if you want it to run at log-in.
 
