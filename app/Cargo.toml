@@ -1,6 +1,6 @@
 [package]
 name = "vista-shift"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "VistaShift — open source wallpaper refresher: a fresh desktop background every day"
 
