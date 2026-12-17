@@ -48,6 +48,9 @@ pub struct ImageEntry {
 pub(crate) struct DecodedImage {
     pub(crate) width: u32,
     pub(crate) height: u32,
+    /// The size of the picture as downloaded (and saved as the wallpaper);
+    /// `width`/`height` describe the possibly smaller on-screen preview.
+    pub(crate) source_size: (u32, u32),
     pub(crate) rgba: Vec<u8>,
     pub(crate) saved_to: PathBuf,
 }
@@ -118,6 +121,9 @@ pub struct WallpaperApp {
     pub(crate) selected: usize,
     pub(crate) state: LoadState,
     pub(crate) texture: Option<egui::TextureHandle>,
+    /// The pixel size of the loaded picture as downloaded — the quality the
+    /// wallpaper really has.
+    pub(crate) source_size: Option<(u32, u32)>,
     /// The embedded logo, shown in the header.
     pub(crate) logo: Option<egui::TextureHandle>,
     /// One preview per recent picture, as it arrives (index = entry index).
@@ -160,6 +166,7 @@ impl WallpaperApp {
             selected: 0,
             state: LoadState::Loading,
             texture: None,
+            source_size: None,
             logo,
             thumbs: HashMap::new(),
             recent_scroll_x: 0.0,
@@ -277,6 +284,7 @@ impl WallpaperApp {
             egui::TextureOptions::LINEAR,
         ));
         self.wallpaper_path = Some(img.saved_to.clone());
+        self.source_size = Some(img.source_size);
         self.state = LoadState::Ready;
         if self.settings.auto_set_wallpaper {
             self.set_wallpaper_async(img.saved_to);
@@ -467,9 +475,13 @@ impl WallpaperApp {
     fn set_wallpaper_async(&mut self, path: PathBuf) {
         self.status = "Setting your wallpaper…".into();
         let tx = self.tx.clone();
+        let quality = self.source_size.map(quality_label);
         std::thread::spawn(move || {
             let msg = match set_desktop_wallpaper(&path) {
-                Ok(()) => "Wallpaper is set on your desktop.".to_string(),
+                Ok(()) => match quality {
+                    Some(q) => format!("Wallpaper is set on your desktop — {q}."),
+                    None => "Wallpaper is set on your desktop.".to_string(),
+                },
                 Err(e) => format!("Could not set the wallpaper: {e}"),
             };
             let _ = tx.send(FetchMsg::Status(msg));
@@ -624,6 +636,20 @@ pub(crate) fn uhd_url(url: &str) -> Option<String> {
     Some(format!("{base}_UHD.jpg"))
 }
 
+/// A short, honest description of a picture's quality, e.g.
+/// `3840 × 2160 · UHD` — so it is visible which version is on the desktop.
+pub fn quality_label((width, height): (u32, u32)) -> String {
+    if width >= 3840 {
+        format!("{width} × {height} · UHD")
+    } else if width >= 2560 {
+        format!("{width} × {height} · QHD")
+    } else if width >= 1920 {
+        format!("{width} × {height} · Full HD")
+    } else {
+        format!("{width} × {height}")
+    }
+}
+
 /// Download a picture in the best quality Bing offers: the original UHD file
 /// first, falling back to the standard link if UHD is not available.
 fn download_best_quality(url: &str) -> Result<Vec<u8>, String> {
@@ -671,6 +697,7 @@ const PREVIEW_MAX_WIDTH: u32 = 2560;
 /// quality download.
 fn decode_picture(bytes: &[u8], date: &str, data_dir: &Path) -> Result<DecodedImage, String> {
     let mut dyn_img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let source_size = (dyn_img.width(), dyn_img.height());
     if dyn_img.width() > PREVIEW_MAX_WIDTH {
         let height = (dyn_img.height() as u64 * PREVIEW_MAX_WIDTH as u64
             / dyn_img.width() as u64)
@@ -693,6 +720,7 @@ fn decode_picture(bytes: &[u8], date: &str, data_dir: &Path) -> Result<DecodedIm
     Ok(DecodedImage {
         width: rgba.width(),
         height: rgba.height(),
+        source_size,
         rgba: rgba.into_raw(),
         saved_to,
     })

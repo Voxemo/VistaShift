@@ -452,6 +452,14 @@ pub fn sidebar_controls(ui: &mut Ui, theme: &Theme, app: &mut WallpaperApp) {
             if !entry.copyright.is_empty() {
                 ui.weak(format!("Credit: {}", entry.copyright));
             }
+            if let Some(size) = app.source_size {
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(format!("Quality: {}", crate::quality_label(size)))
+                        .size(12.0)
+                        .color(theme.accent),
+                );
+            }
         });
         // An honest note when today's picture is not on the feed yet.
         if !entry.date.is_empty() && entry.date != today {

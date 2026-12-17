@@ -374,6 +374,23 @@ fn decode_picture_caps_only_the_preview_not_the_wallpaper() {
 }
 
 #[test]
+fn decode_picture_reports_the_downloaded_size() {
+    let dir = temp_dir("decode-source-size");
+    let decoded = decode_picture(&jpeg_bytes(3840, 2160), "20261216", &dir).unwrap();
+    assert_eq!(decoded.source_size, (3840, 2160));
+    // The preview is smaller, but the reported quality is the real one.
+    assert!(decoded.width < 3840);
+}
+
+#[test]
+fn quality_label_names_the_resolution() {
+    assert_eq!(quality_label((3840, 2160)), "3840 × 2160 · UHD");
+    assert_eq!(quality_label((2560, 1440)), "2560 × 1440 · QHD");
+    assert_eq!(quality_label((1920, 1080)), "1920 × 1080 · Full HD");
+    assert_eq!(quality_label((800, 600)), "800 × 600");
+}
+
+#[test]
 fn decode_picture_does_not_shrink_a_small_picture() {
     let dir = temp_dir("decode-small");
     let decoded = decode_picture(&jpeg_bytes(1920, 1080), "20261216", &dir).unwrap();
@@ -430,12 +447,39 @@ fn autostart_toggles_the_run_entry() {
         out.status.success()
     }
 
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+    // The entry the person really has (if any). Under `cargo test` the
+    // registered exe is the test binary, so it must be put back afterwards
+    // instead of being left pointing at a throw-away file.
+    let original = std::process::Command::new("reg")
+        .args(["query", RUN_KEY, "/v", "VistaShift"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .find(|l| l.contains("REG_SZ"))
+                .and_then(|l| l.split_once("REG_SZ"))
+                .map(|(_, data)| data.trim().to_string())
+        });
+
     // The WinAPI write must land in the Run key, and the delete must remove it.
     apply_autostart(true);
     assert!(run_value_exists(), "enabling writes the Run entry");
     apply_autostart(false);
     assert!(!run_value_exists(), "disabling removes the Run entry");
-    // Leave the entry enabled, matching the shipped default settings.
-    apply_autostart(true);
-    assert!(run_value_exists(), "re-enabling writes it again");
+
+    match original {
+        Some(data) => {
+            let _ = std::process::Command::new("reg")
+                .args([
+                    "add", RUN_KEY, "/v", "VistaShift", "/t", "REG_SZ", "/d", &data, "/f",
+                ])
+                .output();
+            assert!(run_value_exists(), "the original entry is restored");
+        }
+        None => assert!(!run_value_exists(), "no entry is left behind"),
+    }
 }
