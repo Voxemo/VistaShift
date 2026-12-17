@@ -4,56 +4,92 @@
 
 <h1 align="center">VistaShift</h1>
 
-<p align="center"><em>Open source daily wallpaper changer for Windows — a fresh Bing background, every day.</em></p>
+<p align="center"><em>A fresh Bing wallpaper on your desktop every day — a tiny, private, open source app for Windows.</em></p>
+
+<p align="center">
+  <a href="https://github.com/Voxemo/VistaShift/releases/latest"><img alt="Download" src="https://img.shields.io/badge/Download-latest%20release-F24B6A?style=for-the-badge"></a>
+</p>
+
+<p align="center">
+  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue">
+  <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-0078D6">
+  <img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-DEA584">
+  <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-brightgreen">
+  <a href="https://github.com/Voxemo/VistaShift/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/Voxemo/VistaShift?style=social"></a>
+</p>
 
 <p align="center">
   <img src="app/assets/screenshot-twilight.png" alt="VistaShift in the dark Twilight theme" width="640">
   <img src="app/assets/screenshot-daybreak.png" alt="VistaShift in the light Daybreak theme" width="640">
 </p>
 
-VistaShift is a small, open source daily wallpaper changer for Windows that keeps your desktop background fresh and dresses the whole window in a design of its own:
+VistaShift sets Bing's Picture of the Day as your Windows wallpaper, in the original 4K quality, and keeps doing it every day from the system tray. It is one small exe — no installer, no account, no ads, no tracking.
 
-- **Today — from Bing.** Fetches Bing's Picture of the Day and sets it as your wallpaper automatically. If Bing hasn't published today's picture yet, it shows the newest one available and switches over by itself once today's appears.
-- **Two looks, one identity.** Twilight (dark) and Daybreak (light), switched from the header. The title bar paints itself in the app's colours, so the chrome blends into the design without touching your Windows theme.
-- **Lives in the system tray.** Close the window and VistaShift keeps running quietly in the tray, so your wallpaper still changes every day without a restart. Right-click the tray icon to open the window or exit; start it again and it simply brings the running copy back. With *Start with Windows* on, it launches hidden in the tray at log-in.
-- **Original 4K quality.** Pictures are downloaded as Bing's original 3840×2160 file, not the soft 1080p version.
-- **Recent pictures, with real thumbnails.** A scrollable strip of the week's wallpapers — wheel, drag or arrow buttons — each card showing the actual picture, and fully keyboard accessible.
-- **Never offline-broken.** If the network fails, a generated wallpaper keeps things looking intentional.
-- **Your settings, remembered.** Show info in the app, open the picture in a browser, auto-set the wallpaper, auto-update daily, and start with Windows — all saved between runs.
-- **Single small exe.** No installer, no runtime to install. The icon and logo are embedded in the binary.
+## Why you might like it
 
-## Design
+- **Today's picture, in 4K.** Downloads Bing's original 3840×2160 file (not the soft 1080p one) and sets it as your wallpaper. The feed follows your Windows region, so you get today's picture on time instead of yesterday's.
+- **Set it and forget it.** Close the window and VistaShift keeps running quietly in the system tray, changing your wallpaper every day — even if you never restart your PC. With *Start with Windows* on, it launches hidden in the tray when you log in.
+- **Recent pictures.** A scrollable strip of the last week's wallpapers with real thumbnails — click one to use it. Fully keyboard accessible.
+- **Two looks.** Twilight (dark) and Daybreak (light), switched from the header. The title bar paints itself in the app's colours without touching your Windows theme.
+- **Small and quiet.** About 6 MB, no console windows, no runtime to install. If you are offline, a generated wallpaper keeps things looking intentional.
 
-- An 8px spacing rhythm, 8–12px corner radii, and WCAG AA contrast in both themes.
-- Vector icons drawn with primitives, crisp at any DPI (100–200% scaling).
-- A fluid layout: an expanding main column plus a capped sidebar above ~900px, stacking vertically below it — no clipping, no horizontal scroll.
-- Toggle switches instead of checkboxes, hover/focus/active states on everything, and visible focus rings for full keyboard navigation.
+## Your privacy comes first
 
-## Build and run
+VistaShift is built to do one job and stay out of your way.
 
-You need a [Rust toolchain](https://rustup.rs) (2021 edition or newer).
+- **No data collection.** No telemetry, no analytics, no crash reports, no accounts, no ads, no "phone home". Nothing is ever sent to the author or to any third party.
+- **Only one server is contacted: Bing's.** The app fetches the daily picture list and the pictures from `www.bing.com` — exactly what a browser does when it shows Bing's home page. Bing sees the same thing it would see from your browser: your IP address and your region (used to pick the right daily picture). Nothing else leaves your PC.
+- **No unnecessary browser pop-ups.** VistaShift never opens a browser by itself. *Open info in web browser* is off by default and only acts when you click its button.
+- **Everything stays on your PC.** Settings and downloaded pictures live in `%APPDATA%\VistaShift`. The few registry entries it writes are listed below, are current-user only, and need no administrator rights.
+- **Open source and auditable.** The whole app is a few thousand lines of Rust under the MIT license — read it, build it yourself, change it.
+
+## Install
+
+1. Download **VistaShift-v1.0.0-windows-x64.zip** from the [latest release](https://github.com/Voxemo/VistaShift/releases/latest).
+2. Unzip it anywhere and run **VistaShift.exe**.
+3. That's it. Turn on *Start with Windows* if you want it to run at log-in.
+
+The exe is not code-signed yet, so Windows SmartScreen may warn you the first time: choose *More info*, then *Run anyway*. You can verify your download against the SHA-256 in the release notes.
+
+**Using the tray.** Closing the window hides VistaShift in the notification area (it may sit under the `^` arrow — drag it onto the taskbar to keep it visible). Click the icon to open the window; right-click it to *Open* or *Exit*. Starting VistaShift again simply brings the running copy back. If you switch off *Get a new picture every day*, closing the window quits the app instead.
+
+**Uninstall.** Switch off *Start with Windows*, choose *Exit* from the tray icon, then delete the exe and the `%APPDATA%\VistaShift` folder. To also remove the notification identity, delete the registry key `HKEY_CURRENT_USER\Software\Classes\AppUserModelId\Voxemo.VistaShift`. Windows keeps your last wallpaper until you change it in *Settings → Personalization*.
+
+## How it works
+
+- At start-up, on a new day, and every 15 minutes, a background thread asks Bing's feed whether a newer picture is out. When one is, it downloads the UHD version, saves it, and sets it as your wallpaper — even while the window is hidden in the tray.
+- A picture you pick by hand is never overwritten by a re-check; only a genuinely new daily picture replaces it.
+- Each saved picture gets a unique file name, so Windows always refreshes the wallpaper, and only the 14 newest are kept.
+
+## Where things live
+
+- Settings: `%APPDATA%\VistaShift\settings.json`
+- Downloaded wallpapers: `%APPDATA%\VistaShift\` (the 14 newest pictures are kept), plus `icon.png` for the notification
+- Windows registry, current user only:
+  - *Start with Windows* → `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (value `VistaShift`)
+  - Notification name and logo → `HKCU\Software\Classes\AppUserModelId\Voxemo.VistaShift`
+
+## Build from source
+
+You need a [Rust toolchain](https://rustup.rs), version 1.85 or newer (the project uses the 2024 edition).
 
 ```
 cd app
 cargo run --release
 ```
 
-The launchable app lands in `app/target/release/vista-shift.exe` with the VistaShift icon baked in.
+The app lands in `app/target/release/vista-shift.exe` with the VistaShift icon baked in.
 
-## Command-line options
+### Command-line options
 
 | Option | What it does |
 | --- | --- |
 | `--background` | Starts hidden in the system tray, without showing the window (what the *Start with Windows* entry uses). |
 | `--screenshot <path>` | Opens unfocused at the bottom of the window stack and saves a PNG of the window to `<path>` — handy for docs and testing. |
 
-## Where things live
+For layout checks at different sizes, set `VISTASHIFT_WINDOW` before launching (for example `1280x800`).
 
-- Settings: `%APPDATA%\VistaShift\settings.json`
-- Downloaded wallpapers: `%APPDATA%\VistaShift\` (the 14 newest pictures are kept)
-- Windows registry (current user only): the *Start with Windows* entry under `...\CurrentVersion\Run`, and a small notification identity under `Software\Classes\AppUserModelId\Voxemo.VistaShift` (the name and logo shown on the tray notification, with `icon.png` beside the settings).
-
-## Development
+### Tests
 
 ```
 cd app
@@ -65,7 +101,22 @@ The suite lives in its own folders, away from the production modules:
 - `app/src/tests/` — unit tests, one file per module: app logic, components, theme tokens, widget helpers.
 - `app/tests/` — integration tests against the public API, used exactly as an outside consumer would.
 
-For layout checks at different sizes, set `VISTASHIFT_WINDOW` before launching (e.g. `1280x800`).
+## Design
+
+- An 8px spacing rhythm, 8–12px corner radii, and WCAG AA contrast in both themes.
+- Vector icons drawn with primitives, crisp at any DPI (100–200% scaling).
+- A fluid layout: an expanding main column plus a capped sidebar above ~900px, stacking vertically below it — no clipping, no horizontal scroll.
+- Toggle switches instead of checkboxes, hover/focus/active states on everything, and visible focus rings for full keyboard navigation.
+
+## Support the project
+
+If VistaShift is useful to you and you use it every day, please **⭐ star the repository** — it costs nothing, and it helps other people find a wallpaper app that respects their privacy. Bug reports, ideas and pull requests are very welcome in the [issue tracker](https://github.com/Voxemo/VistaShift/issues).
+
+## Good to know
+
+VistaShift is an independent open source project and is not affiliated with or endorsed by Microsoft or Bing. The pictures belong to their photographers and owners; the credit for each one is shown in the app. They are downloaded for your personal desktop use, exactly like Bing's own wallpaper feature.
+
+It is built and tested on Windows 11. The title bar matches the theme colours on Windows 11; on older Windows 10 builds it falls back to a matching light or dark title bar.
 
 ## License
 
