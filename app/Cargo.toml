@@ -1,0 +1,33 @@
+[package]
+name = "vista-shift"
+version = "1.0.0"
+edition = "2024"
+description = "VistaShift — open source wallpaper refresher: a fresh desktop background every day"
+
+[dependencies]
+eframe = "0.29"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+ureq = "2"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+winapi = { version = "0.3", features = ["winuser", "wingdi", "windef", "dwmapi", "winnt", "winreg", "shellapi"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[build-dependencies]
+embed-resource = "3"
+
+# The window must stay smooth when clicking and dragging: optimise even the
+# debug build, so what the person runs feels like a release build.
+[profile.dev]
+opt-level = 3
+codegen-units = 4
+
+[profile.release]
+opt-level = 3
+lto = true
+# Size tuning: one codegen unit lets LTO see the whole crate at once,
+# aborting on panic drops the unwinding tables, and stripping removes
+# symbol tables nothing reads at runtime.
+codegen-units = 1
+panic = "abort"
+strip = true
